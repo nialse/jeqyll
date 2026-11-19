@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="656" viewBox="0 98 960 656"
+     role="img" aria-labelledby="title desc">
+  <title id="title">How jeqy runs a filter</title>
+  <desc id="desc">Proposed per-input rewind. Compile the filter and initialize the reader once. The reader's state lives in the permanent arena. For each input, evaluate the filter, emit any results, and restore the checkpoint before reading the next input.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#41575a"/>
+    </marker>
+    <marker id="return-arrow" viewBox="0 0 10 10" refX="9" refY="5"
+            markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#4a6b65"/>
+    </marker>
+  </defs>
+
+  <rect width="960" height="754" fill="#faf9f5"/>
+  <g font-family="DejaVu Sans, sans-serif" fill="#193331">
+    <g stroke="#bec9c3" stroke-width="1.25" fill="#fff">
+      <rect x="52" y="124" width="248" height="76" rx="10"/>
+      <rect x="356" y="124" width="248" height="76" rx="10" fill="#164e47" stroke="none"/>
+      <rect x="52" y="388" width="248" height="76" rx="10"/>
+      <rect x="660" y="388" width="248" height="76" rx="10"/>
+    </g>
+    <rect x="356" y="388" width="248" height="76" rx="10" fill="#164e47"/>
+
+    <g text-anchor="middle" font-size="21" font-weight="bold">
+      <text x="176" y="153">Filter</text>
+      <text x="480" y="156" fill="#fff">Compile<tspan x="480" dy="26">AST</tspan></text>
+      <text x="176" y="417">Input</text>
+      <text x="480" y="420" fill="#fff">Evaluate<tspan x="480" dy="26">AST</tspan></text>
+      <text x="784" y="417">Output</text>
+    </g>
+    <g fill="#edf1ed">
+      <rect x="139" y="163" width="74" height="27" rx="5"/>
+      <rect x="96" y="427" width="160" height="27" rx="5"/>
+      <rect x="746" y="427" width="76" height="27" rx="5"/>
+    </g>
+    <g font-family="DejaVu Sans Mono, monospace" font-size="16" text-anchor="middle" fill="#304741">
+      <text x="176" y="182">.name</text>
+      <text x="176" y="446">{"name":"Ada"}</text>
+      <text x="784" y="446">"Ada"</text>
+    </g>
+
+    <g fill="none" stroke="#41575a" stroke-width="2.4" marker-end="url(#arrow)">
+      <path d="M308 162 H348"/>
+      <path d="M308 426 H348"/>
+      <path d="M612 426 H652"/>
+    </g>
+
+    <path d="M480 200 V256 M480 332 V388 M480 464 V520 M480 596 V652" fill="none"
+          stroke="#72867f" stroke-width="1.8" stroke-dasharray="3 4"/>
+    <rect x="356" y="256" width="248" height="76" rx="10" fill="#f0e9db"/>
+    <rect x="356" y="520" width="248" height="76" rx="10" fill="#e5efe9"/>
+    <g font-size="21" font-weight="bold" text-anchor="middle">
+      <text x="480" y="288">Permanent<tspan x="480" dy="26">Arena</tspan></text>
+      <text x="480" y="552">Transient<tspan x="480" dy="26">Arena</tspan></text>
+    </g>
+
+    <rect x="356" y="652" width="248" height="76" rx="10" fill="#164e47"/>
+    <text x="480" y="684" font-size="21" font-weight="bold" text-anchor="middle" fill="#fff">Restore<tspan x="480" dy="26">Checkpoint</tspan></text>
+    <g fill="none" stroke="#4a6b65" stroke-width="2.2" marker-end="url(#return-arrow)">
+      <path d="M784 472 V674 Q784 690 768 690 H612"/>
+      <path d="M348 690 H192 Q176 690 176 674 V472"/>
+    </g>
+  </g>
+</svg>
