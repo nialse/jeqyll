@@ -2945,6 +2945,33 @@ done:
   ret i64 %i
 }
 
+; Index of the first quote, backslash or control byte at or after %start in
+; mapped input (the zero bytes after the data stop it).
+define internal i64 @json_scan_plain(ptr %data, i64 %start) alwaysinline {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %start, %entry ], [ %next, %plain ]
+  %p = getelementptr i8, ptr %data, i64 %i
+  %v = load <16 x i8>, ptr %p, align 1
+  %vq = icmp eq <16 x i8> %v, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %vs = icmp eq <16 x i8> %v, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %vc = icmp ult <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %vqs = or <16 x i1> %vq, %vs
+  %vany = or <16 x i1> %vqs, %vc
+  %bits16 = bitcast <16 x i1> %vany to i16
+  %none = icmp eq i16 %bits16, 0
+  br i1 %none, label %plain, label %hit
+plain:
+  %next = add i64 %i, 16
+  br label %loop
+hit:
+  %idx16 = call i16 @llvm.cttz.i16(i16 %bits16, i1 true)
+  %idx = zext i16 %idx16 to i64
+  %at = add i64 %i, %idx
+  ret i64 %at
+}
+
 ; Position after the JSON value at or after %start, validating it without
 ; building anything, or -1 when the full parser must decide. Iterative: the
 ; open containers are a bit stack (1 = object), so nesting beyond 63 levels
@@ -2953,9 +2980,9 @@ define internal i64 @json_skip(ptr %data, i64 %length, i64 %start, i32 %depth) {
 entry:
   br label %value
 value:
-  %vi0 = phi i64 [ %start, %entry ], [ %colonafter, %keycolon ], [ %arrnext, %arraycomma ], [ %arrfirst, %arrayopen ]
-  %vstack = phi i64 [ 0, %entry ], [ %kstack, %keycolon ], [ %astack, %arraycomma ], [ %pushedarray, %arrayopen ]
-  %vd = phi i32 [ 0, %entry ], [ %kd, %keycolon ], [ %ad, %arraycomma ], [ %pushedd, %arrayopen ]
+  %vi0 = phi i64 [ %start, %entry ], [ %colonafter, %keycolon ], [ %arrnext, %arraycomma ], [ %arrfirst, %arrayopen ], [ %fv, %fastgeneralvalue ]
+  %vstack = phi i64 [ 0, %entry ], [ %kstack, %keycolon ], [ %astack, %arraycomma ], [ %pushedarray, %arrayopen ], [ %kstack, %fastgeneralvalue ]
+  %vd = phi i32 [ 0, %entry ], [ %kd, %keycolon ], [ %ad, %arraycomma ], [ %pushedd, %arrayopen ], [ %kd, %fastgeneralvalue ]
   %vi = call i64 @json_space_padded(ptr %data, i64 %vi0)
   br label %dispatch
 dispatch:
@@ -3036,12 +3063,79 @@ key:
   %ki = phi i64 [ %oi, %ofirst ], [ %objnext, %objectcomma ]
   %kstack = phi i64 [ %ostack, %ofirst ], [ %astack, %objectcomma ]
   %kd = phi i32 [ %od, %ofirst ], [ %ad, %objectcomma ]
-  %kp = getelementptr i8, ptr %data, i64 %ki
+  br label %fast
+; The common member shape, `"key":scalar,"`, without whitespace or escapes,
+; in a tight loop. Anything else continues in the general code from the
+; member, value or separator it reached.
+fast:
+  %fi = phi i64 [ %ki, %key ], [ %fnextmember, %fastcommacheck ]
+  %fp = getelementptr i8, ptr %data, i64 %fi
+  %fc = load i8, ptr %fp
+  %fq = icmp eq i8 %fc, 34
+  br i1 %fq, label %fastkey, label %keyslow
+fastkey:
+  %fks = add i64 %fi, 1
+  %fke = call i64 @json_scan_plain(ptr %data, i64 %fks)
+  %fkep = getelementptr i8, ptr %data, i64 %fke
+  %fkec = load i8, ptr %fkep
+  %fkq = icmp eq i8 %fkec, 34
+  br i1 %fkq, label %fastcolon, label %keyslow
+fastcolon:
+  %fcp = getelementptr i8, ptr %fkep, i64 1
+  %fcc = load i8, ptr %fcp
+  %fcolon = icmp eq i8 %fcc, 58
+  br i1 %fcolon, label %fastvalue, label %keyslow
+fastvalue:
+  %fv = add i64 %fke, 2
+  %fvp = getelementptr i8, ptr %fkep, i64 2
+  %fvc = load i8, ptr %fvp
+  switch i8 %fvc, label %fastvnumcheck [ i8 34, label %fastvstring i8 116, label %fastvliteral i8 102, label %fastvliteral i8 110, label %fastvliteral ]
+fastvstring:
+  %fvs = add i64 %fv, 1
+  %fve = call i64 @json_scan_plain(ptr %data, i64 %fvs)
+  %fvep = getelementptr i8, ptr %data, i64 %fve
+  %fvec = load i8, ptr %fvep
+  %fvq = icmp eq i8 %fvec, 34
+  %fvend = add i64 %fve, 1
+  br i1 %fvq, label %fastafter, label %fastgeneralvalue
+fastvnumcheck:
+  %fvd = sub i8 %fvc, 48
+  %fvdigit = icmp ult i8 %fvd, 10
+  %fvminus = icmp eq i8 %fvc, 45
+  %fvnumeric = or i1 %fvdigit, %fvminus
+  br i1 %fvnumeric, label %fastvnumber, label %fastgeneralvalue
+fastvnumber:
+  %fvn = call i64 @json_skip_number(ptr %data, i64 %length, i64 %fv)
+  %fvnbad = icmp slt i64 %fvn, 0
+  br i1 %fvnbad, label %bad, label %fastafter
+fastvliteral:
+  %fvl = call i64 @json_skip_literal(ptr %data, i64 %length, i64 %fv, i8 %fvc)
+  %fvlbad = icmp slt i64 %fvl, 0
+  br i1 %fvlbad, label %bad, label %fastafter
+fastgeneralvalue:
+  br label %value
+fastafter:
+  %fa = phi i64 [ %fvend, %fastvstring ], [ %fvn, %fastvnumber ], [ %fvl, %fastvliteral ]
+  %fap = getelementptr i8, ptr %data, i64 %fa
+  %fac = load i8, ptr %fap
+  %facomma = icmp eq i8 %fac, 44
+  br i1 %facomma, label %fastcommacheck, label %fastgeneralafter
+fastcommacheck:
+  %fnextmember = add i64 %fa, 1
+  %fnp = getelementptr i8, ptr %fap, i64 1
+  %fnc = load i8, ptr %fnp
+  %fnq = icmp eq i8 %fnc, 34
+  br i1 %fnq, label %fast, label %fastgeneralafter
+fastgeneralafter:
+  br label %after
+keyslow:
+  %ksi = phi i64 [ %fi, %fast ], [ %fi, %fastkey ], [ %fi, %fastcolon ]
+  %kp = getelementptr i8, ptr %data, i64 %ksi
   %kc = load i8, ptr %kp
   %kquote = icmp eq i8 %kc, 34
   br i1 %kquote, label %keystring, label %bad
 keystring:
-  %ks = add i64 %ki, 1
+  %ks = add i64 %ksi, 1
   %ke = call i64 @json_skip_string(ptr %data, i64 %length, i64 %ks)
   %kbad = icmp slt i64 %ke, 0
   br i1 %kbad, label %bad, label %keyspace
@@ -3078,9 +3172,9 @@ aemptyclose:
   br label %pop
 ; A value just ended at %ai2 (exclusive) inside the containers on the stack.
 after:
-  %afi = phi i64 [ %se, %string ], [ %ne, %number ], [ %le, %literalend ], [ %le, %lboundary ], [ %popi, %popped ]
-  %astack = phi i64 [ %vstack, %string ], [ %vstack, %number ], [ %vstack, %literalend ], [ %vstack, %lboundary ], [ %popstack, %popped ]
-  %ad = phi i32 [ %vd, %string ], [ %vd, %number ], [ %vd, %literalend ], [ %vd, %lboundary ], [ %popd, %popped ]
+  %afi = phi i64 [ %se, %string ], [ %ne, %number ], [ %le, %literalend ], [ %le, %lboundary ], [ %popi, %popped ], [ %fa, %fastgeneralafter ]
+  %astack = phi i64 [ %vstack, %string ], [ %vstack, %number ], [ %vstack, %literalend ], [ %vstack, %lboundary ], [ %popstack, %popped ], [ %kstack, %fastgeneralafter ]
+  %ad = phi i32 [ %vd, %string ], [ %vd, %number ], [ %vd, %literalend ], [ %vd, %lboundary ], [ %popd, %popped ], [ %kd, %fastgeneralafter ]
   %top = icmp eq i32 %ad, 0
   br i1 %top, label %done, label %separator
 separator:
