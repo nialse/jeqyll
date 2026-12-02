@@ -2505,12 +2505,90 @@ emptydone:
   ret ptr %obj
 member:
   %mi = phi i64 [ %i0, %emptycheck ], [ %nextmember, %comma ]
-  %mp = getelementptr i8, ptr %data, i64 %mi
+  %plankind0 = load i32, ptr %plan
+  %mapplan = icmp eq i32 %plankind0, 2
+  %maskp = getelementptr %PD, ptr %plan, i32 0, i32 3
+  %mask = load i64, ptr %maskp
+  br i1 %mapplan, label %fast, label %general
+; Members whose key length no planned member has, with a scalar value and no
+; whitespace or escapes, are skipped in a tight loop; anything else goes to
+; the general code from the member it reached.
+fast:
+  %fi = phi i64 [ %mi, %member ], [ %fnext, %fastcomma ]
+  %fp = getelementptr i8, ptr %data, i64 %fi
+  %fc = load i8, ptr %fp
+  %fq = icmp eq i8 %fc, 34
+  br i1 %fq, label %fastkey, label %fastgeneral
+fastkey:
+  %fks = add i64 %fi, 1
+  %fke = call i64 @json_scan_plain(ptr %data, i64 %fks)
+  %fkep = getelementptr i8, ptr %data, i64 %fke
+  %fkec = load i8, ptr %fkep
+  %fkq = icmp eq i8 %fkec, 34
+  %fcp = getelementptr i8, ptr %fkep, i64 1
+  %fcc = load i8, ptr %fcp
+  %fcolon = icmp eq i8 %fcc, 58
+  %fshape = and i1 %fkq, %fcolon
+  %fklen = sub i64 %fke, %fks
+  %fbit = and i64 %fklen, 63
+  %fshift = lshr i64 %mask, %fbit
+  %fplannable = trunc i64 %fshift to i1
+  %fskippable = xor i1 %fplannable, true
+  %fgo = and i1 %fshape, %fskippable
+  br i1 %fgo, label %fastvalue, label %fastgeneral
+fastvalue:
+  %fv = add i64 %fke, 2
+  %fvp = getelementptr i8, ptr %fkep, i64 2
+  %fvc = load i8, ptr %fvp
+  switch i8 %fvc, label %fastvnumcheck [ i8 34, label %fastvstring i8 116, label %fastvliteral i8 102, label %fastvliteral i8 110, label %fastvliteral ]
+fastvstring:
+  %fvs = add i64 %fv, 1
+  %fve = call i64 @json_scan_plain(ptr %data, i64 %fvs)
+  %fvep = getelementptr i8, ptr %data, i64 %fve
+  %fvec = load i8, ptr %fvep
+  %fvq = icmp eq i8 %fvec, 34
+  %fvend = add i64 %fve, 1
+  br i1 %fvq, label %fastafter, label %fastgeneral
+fastvnumcheck:
+  %fvd = sub i8 %fvc, 48
+  %fvdigit = icmp ult i8 %fvd, 10
+  %fvminus = icmp eq i8 %fvc, 45
+  %fvnumeric = or i1 %fvdigit, %fvminus
+  br i1 %fvnumeric, label %fastvnumber, label %fastgeneral
+fastvnumber:
+  %fvn = call i64 @json_skip_number(ptr %data, i64 %length, i64 %fv)
+  %fvnbad = icmp slt i64 %fvn, 0
+  br i1 %fvnbad, label %bail, label %fastafter
+fastvliteral:
+  %fvl = call i64 @json_skip_literal(ptr %data, i64 %length, i64 %fv, i8 %fvc)
+  %fvlbad = icmp slt i64 %fvl, 0
+  br i1 %fvlbad, label %bail, label %fastafter
+fastafter:
+  %fa = phi i64 [ %fvend, %fastvstring ], [ %fvn, %fastvnumber ], [ %fvl, %fastvliteral ]
+  %fap = getelementptr i8, ptr %data, i64 %fa
+  %fac = load i8, ptr %fap
+  %facomma = icmp eq i8 %fac, 44
+  br i1 %facomma, label %fastcomma, label %fastclosecheck
+fastcomma:
+  %fnext = add i64 %fa, 1
+  %fnp = getelementptr i8, ptr %fap, i64 1
+  %fnc = load i8, ptr %fnp
+  %fnq = icmp eq i8 %fnc, 34
+  br i1 %fnq, label %fast, label %fastseparator
+fastclosecheck:
+  br label %fastseparator
+fastseparator:
+  br label %separator
+fastgeneral:
+  br label %general
+general:
+  %gi = phi i64 [ %mi, %member ], [ %fi, %fastgeneral ]
+  %mp = getelementptr i8, ptr %data, i64 %gi
   %mc = load i8, ptr %mp
   %quote = icmp eq i8 %mc, 34
   br i1 %quote, label %key, label %bail
 key:
-  %ks = add i64 %mi, 1
+  %ks = add i64 %gi, 1
   %ke = call i64 @json_skip_plain_key(ptr %data, i64 %length, i64 %ks)
   %keybad = icmp slt i64 %ke, 0
   br i1 %keybad, label %bail, label %colon
@@ -2601,7 +2679,7 @@ insertkey:
   %afterbuilt = load i64, ptr %offset
   br label %separator
 separator:
-  %si0 = phi i64 [ %skipped, %skipcheck ], [ %afterbuilt, %insertkey ]
+  %si0 = phi i64 [ %skipped, %skipcheck ], [ %afterbuilt, %insertkey ], [ %fa, %fastseparator ]
   %si = call i64 @json_space_padded(ptr %data, i64 %si0)
   br label %sepbyte
 sepbyte:
