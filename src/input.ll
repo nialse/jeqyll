@@ -9,6 +9,7 @@
 @j_parse_error_message = external global ptr
 @j_parse_error_path = external global ptr
 @in_scratch_data = internal global ptr null
+@in_plan = internal global ptr null
 @in_scratch_cap = internal global i64 0
 @mtrt_errno_EINTR = external constant i32
 @in_dash = private constant [2 x i8] c"-\00"
@@ -59,6 +60,7 @@ declare ptr @j_at(ptr, i64)
 declare ptr @j_object()
 declare void @j_put(ptr, ptr, ptr)
 declare ptr @j_parse(ptr, i64, ptr)
+declare ptr @j_parse_project(ptr, i64, ptr, ptr)
 declare ptr @j_dump(ptr, i32)
 declare void @j_fail(ptr)
 declare void @j_copy(ptr, ptr, i64)
@@ -223,6 +225,13 @@ release:
   store i64 0, ptr %endp
   br label %done
 done:
+  ret void
+}
+
+; Restricts top-level values read from mapped files to the members named by
+; a projection plan (see project.ll); null parses every value in full.
+define void @j_input_project(ptr %plan) {
+  store ptr %plan, ptr @in_plan
   ret void
 }
 
@@ -1381,8 +1390,24 @@ mdparse:
   store ptr %mdp0, ptr %ndolep
   %mdslice = getelementptr i8, ptr %mdbuf, i64 %mdpos
   %mdlen = sub i64 %mdend, %mdpos
+  %mdplan = load ptr, ptr @in_plan
+  %mdplanned = icmp ne ptr %mdplan, null
+  br i1 %mdplanned, label %mdproject, label %mdfull
+mdproject:
   store i64 0, ptr %ndoff
-  %mdval = call ptr @j_parse(ptr %mdslice, i64 %mdlen, ptr %ndoff)
+  %mdpval = call ptr @j_parse_project(ptr %mdslice, i64 %mdlen, ptr %ndoff, ptr %mdplan)
+  %mdpok = icmp ne ptr %mdpval, null
+  br i1 %mdpok, label %mdgot, label %mdprojectfail
+mdprojectfail:
+  %mdpe = load ptr, ptr %ndole
+  store ptr %mdpe, ptr @j_error
+  br label %mdfull
+mdfull:
+  store i64 0, ptr %ndoff
+  %mdfval = call ptr @j_parse(ptr %mdslice, i64 %mdlen, ptr %ndoff)
+  br label %mdgot
+mdgot:
+  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ]
   %mdok = icmp ne ptr %mdval, null
   br i1 %mdok, label %mdused, label %ndrestore
 mdused:

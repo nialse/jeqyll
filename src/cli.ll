@@ -154,6 +154,8 @@ declare void @j_iter_into(ptr, ptr, ptr, ptr)
 declare void @j_collect_start()
 declare ptr @j_gc_value(ptr)
 declare ptr @j_input_new(ptr, i32)
+declare void @j_input_project(ptr)
+declare ptr @j_project_plan(ptr, ptr, i64, i32)
 declare ptr @j_input_next(ptr)
 declare void @j_input_defer(ptr, i1)
 declare ptr @j_input_name(ptr)
@@ -1521,6 +1523,8 @@ defaultstdin:
 setinputs:
   %reader = call ptr @j_input_new(ptr %files, i32 %flags)
   store ptr %reader, ptr @cli_reader
+  %plan = call ptr @j_project_plan(ptr %ast, ptr %source, i64 %sourcelen, i32 %flags)
+  call void @j_input_project(ptr %plan)
   %iterator = alloca ptr
   call void @j_collect_start()
   br i1 %nullinput, label %nullvalue, label %runloop
