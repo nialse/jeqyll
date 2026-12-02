@@ -2350,8 +2350,7 @@ define internal ptr @json_project_value(ptr %data, i64 %length, ptr %offset, ptr
 entry:
   %old = load i64, ptr %offset
   %pos = call i64 @json_space_padded(ptr %data, i64 %old)
-  %inside = icmp ult i64 %pos, %length
-  br i1 %inside, label %dispatch, label %bail
+  br label %dispatch
 dispatch:
   %p = getelementptr i8, ptr %data, i64 %pos
   %c = load i8, ptr %p
@@ -2410,8 +2409,7 @@ entry:
   %arr = call ptr @j_array()
   %first = add i64 %start, 1
   %i0 = call i64 @json_space_padded(ptr %data, i64 %first)
-  %has0 = icmp ult i64 %i0, %length
-  br i1 %has0, label %emptycheck, label %bail
+  br label %emptycheck
 emptycheck:
   %p0 = getelementptr i8, ptr %data, i64 %i0
   %c0 = load i8, ptr %p0
@@ -2431,8 +2429,7 @@ push:
   call void @j_push(ptr %arr, ptr %v)
   %after = load i64, ptr %offset
   %si = call i64 @json_space_padded(ptr %data, i64 %after)
-  %shas = icmp ult i64 %si, %length
-  br i1 %shas, label %sepbyte, label %bail
+  br label %sepbyte
 sepbyte:
   %sp = getelementptr i8, ptr %data, i64 %si
   %sc = load i8, ptr %sp
@@ -2496,8 +2493,7 @@ entry:
   %obj = call ptr @j_object()
   %first = add i64 %start, 1
   %i0 = call i64 @json_space_padded(ptr %data, i64 %first)
-  %has0 = icmp ult i64 %i0, %length
-  br i1 %has0, label %emptycheck, label %bail
+  br label %emptycheck
 emptycheck:
   %p0 = getelementptr i8, ptr %data, i64 %i0
   %c0 = load i8, ptr %p0
@@ -2521,8 +2517,7 @@ key:
 colon:
   %afterkey = add i64 %ke, 1
   %ci = call i64 @json_space_padded(ptr %data, i64 %afterkey)
-  %chas = icmp ult i64 %ci, %length
-  br i1 %chas, label %colonbyte, label %bail
+  br label %colonbyte
 colonbyte:
   %cp = getelementptr i8, ptr %data, i64 %ci
   %cc = load i8, ptr %cp
@@ -2531,8 +2526,7 @@ colonbyte:
 value:
   %vstart0 = add i64 %ci, 1
   %vi = call i64 @json_space_padded(ptr %data, i64 %vstart0)
-  %vhas = icmp ult i64 %vi, %length
-  br i1 %vhas, label %lookup, label %bail
+  br label %lookup
 lookup:
   %kp = getelementptr i8, ptr %data, i64 %ks
   %klen = sub i64 %ke, %ks
@@ -2609,8 +2603,7 @@ insertkey:
 separator:
   %si0 = phi i64 [ %skipped, %skipcheck ], [ %afterbuilt, %insertkey ]
   %si = call i64 @json_space_padded(ptr %data, i64 %si0)
-  %shas = icmp ult i64 %si, %length
-  br i1 %shas, label %sepbyte, label %bail
+  br label %sepbyte
 sepbyte:
   %sp = getelementptr i8, ptr %data, i64 %si
   %sc = load i8, ptr %sp
@@ -2618,8 +2611,7 @@ sepbyte:
 comma:
   %afterc = add i64 %si, 1
   %nextmember = call i64 @json_space_padded(ptr %data, i64 %afterc)
-  %nhas = icmp ult i64 %nextmember, %length
-  br i1 %nhas, label %member, label %bail
+  br label %member
 close:
   %end = add i64 %si, 1
   store i64 %end, ptr %offset

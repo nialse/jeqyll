@@ -4,8 +4,9 @@
 Usage: bench/sjq_bench.py DATA_DIR [--jeqy PATH] [--sjq PATH] [--runs N] [--only 1,3]
 
 DATA_DIR holds tweets.ndjson and timeline.json from sjq's bench/make_data.py.
-Each workload runs with stdout to a file; outputs are compared byte for byte
-before timing.  Reported times are the minimum wall time over N runs.
+Each workload runs with stdout to a file; outputs are compared byte for byte.
+Runs of the two tools alternate, and reported times are the minimum wall
+time over N runs of each.
 """
 import argparse
 import hashlib
@@ -66,14 +67,15 @@ def main():
             continue
         path = os.path.join(args.data, file)
         outs = {}
-        times = {}
-        for name, exe in (("sjq", args.sjq), ("jeqy", args.jeqy)):
-            out_path = os.path.join(args.tmp, f"bench-{name}-{i}.out")
-            best = math.inf
-            for _ in range(args.runs):
-                best = min(best, run([exe, *filt, path], out_path))
-            times[name] = best
-            outs[name] = digest(out_path)
+        times = {"sjq": math.inf, "jeqy": math.inf}
+        tools = (("sjq", args.sjq), ("jeqy", args.jeqy))
+        # Alternate the tools so drifting machine state affects both alike.
+        for _ in range(args.runs):
+            for name, exe in tools:
+                out_path = os.path.join(args.tmp, f"bench-{name}-{i}.out")
+                times[name] = min(times[name], run([exe, *filt, path], out_path))
+        for name, _ in tools:
+            outs[name] = digest(os.path.join(args.tmp, f"bench-{name}-{i}.out"))
         match = "same" if outs["sjq"] == outs["jeqy"] else "DIFF"
         ratio = times["jeqy"] / times["sjq"]
         ratios.append(ratio)
