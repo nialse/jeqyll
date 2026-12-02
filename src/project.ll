@@ -2,14 +2,17 @@
 ;
 ; The analysis walks the compiled AST from the output backwards. A demand is
 ; NONE (false: the input is never observed), TOP (true: the whole value may be
-; observed) or a map (object) from member names to member demands, meaning the
-; value is only ever indexed by those names. Anything the analysis does not
+; observed), a map (object) from member names to member demands, meaning the
+; value is only ever indexed by those names, SHALLOW (the number 0: only the
+; value's shape is observed, as by length), or EACH (a one-element array
+; holding the demand on every element of an array). Anything the analysis does not
 ; model demands TOP, so an unknown construct can only make projection weaker.
 ; Programs that read further inputs, define functions or load modules are not
 ; projected at all, nor are raw, slurped, sequence or streamed inputs.
 ;
 ; The result is frozen into permanent storage as a %PD tree for the parser:
-; { i32 kind (0 none, 1 top, 2 members), i32 count, ptr entries, i64 mask },
+; { i32 kind (0 none, 1 top, 2 members, 3 shallow, 4 each), i32 count,
+;   ptr entries (for each: the element plan), i64 mask },
 ; each entry { ptr name bytes, i64 name length, ptr child %PD }; bit n of the
 ; mask is set when some member name has a length congruent to n modulo 64.
 
@@ -25,8 +28,19 @@
 @pj_word_include = private constant [8 x i8] c"include\00"
 @pj_name_select = private constant [7 x i8] c"select\00"
 @pj_name_empty = private constant [6 x i8] c"empty\00"
+@pj_name_length = private constant [7 x i8] c"length\00"
+@pj_name_map = private constant [4 x i8] c"map\00"
+@pj_name_group_by = private constant [9 x i8] c"group_by\00"
+@pj_name_sort_by = private constant [8 x i8] c"sort_by\00"
+@pj_name_unique_by = private constant [10 x i8] c"unique_by\00"
+@pj_name_min_by = private constant [7 x i8] c"min_by\00"
+@pj_name_max_by = private constant [7 x i8] c"max_by\00"
 
 declare ptr @j_bool(i1)
+declare ptr @j_num(double)
+declare ptr @j_array()
+declare void @j_push(ptr, ptr)
+declare ptr @j_at(ptr, i64)
 declare ptr @j_object()
 declare void @j_put(ptr, ptr, ptr)
 declare ptr @j_get(ptr, ptr)
@@ -42,6 +56,33 @@ define internal ptr @pj_none() {
 define internal ptr @pj_top() {
   %v = call ptr @j_bool(i1 true)
   ret ptr %v
+}
+
+define internal ptr @pj_shallow() {
+  %v = call ptr @j_num(double 0.0)
+  ret ptr %v
+}
+
+define internal ptr @pj_each(ptr %element) {
+  %a = call ptr @j_array()
+  call void @j_push(ptr %a, ptr %element)
+  ret ptr %a
+}
+
+; The demand on the elements of an array whose demand is %d.
+define internal ptr @pj_elem(ptr %d) {
+entry:
+  %t = load i32, ptr %d
+  switch i32 %t, label %top [ i32 0, label %none i32 1, label %none i32 3, label %none i32 5, label %each ]
+none:
+  %n = call ptr @pj_none()
+  ret ptr %n
+each:
+  %e = call ptr @j_at(ptr %d, i64 0)
+  ret ptr %e
+top:
+  %tp = call ptr @pj_top()
+  ret ptr %tp
 }
 
 define internal i32 @pj_tag(ptr %v) {
@@ -67,10 +108,35 @@ checktop:
   %atop = icmp eq i32 %ta, 2
   %btop = icmp eq i32 %tb, 2
   %anytop = or i1 %atop, %btop
-  br i1 %anytop, label %top, label %merge
+  br i1 %anytop, label %top, label %kinds
 top:
   %t = call ptr @pj_top()
   ret ptr %t
+kinds:
+  %same = icmp eq i32 %ta, %tb
+  br i1 %same, label %samekind, label %mixed
+samekind:
+  switch i32 %ta, label %top [ i32 6, label %merge i32 3, label %reta2 i32 5, label %eachmerge ]
+reta2:
+  ret ptr %a
+eachmerge:
+  %ea = call ptr @j_at(ptr %a, i64 0)
+  %eb = call ptr @j_at(ptr %b, i64 0)
+  %eu = call ptr @pj_union(ptr %ea, ptr %eb)
+  %ee = call ptr @pj_each(ptr %eu)
+  ret ptr %ee
+mixed:
+  %aeach = icmp eq i32 %ta, 5
+  %beach = icmp eq i32 %tb, 5
+  %ashallow = icmp eq i32 %ta, 3
+  %bshallow = icmp eq i32 %tb, 3
+  %aeb = and i1 %aeach, %bshallow
+  %bea = and i1 %beach, %ashallow
+  br i1 %aeb, label %reta2, label %mixed2
+mixed2:
+  br i1 %bea, label %retb2, label %top
+retb2:
+  ret ptr %b
 merge:
   %out = call ptr @j_object()
   call void @pj_copy_members(ptr %out, ptr %a)
@@ -153,7 +219,7 @@ dispatch:
     i32 3, label %comma
     i32 4, label %binary
     i32 5, label %field
-    i32 6, label %wholea
+    i32 6, label %iterate
     i32 7, label %call
     i32 8, label %wholea
     i32 9, label %object
@@ -192,7 +258,14 @@ fieldliteral:
   %key = call ptr @pj_child(ptr %b, i32 2)
   %keytag = call i32 @pj_tag(ptr %key)
   %stringkey = icmp eq i32 %keytag, 4
-  br i1 %stringkey, label %fieldmap, label %fieldgeneral
+  br i1 %stringkey, label %fieldmap, label %fieldnumber
+fieldnumber:
+  %numberkey = icmp eq i32 %keytag, 3
+  br i1 %numberkey, label %fieldindex, label %fieldgeneral
+fieldindex:
+  %ixd = call ptr @pj_each(ptr %out)
+  %fid = call ptr @pj_demand(ptr %a, ptr %ixd)
+  ret ptr %fid
 fieldmap:
   %map = call ptr @j_object()
   call void @j_put(ptr %map, ptr %key, ptr %out)
@@ -203,6 +276,10 @@ fieldgeneral:
   %gb = call ptr @pj_demand(ptr %b, ptr %top)
   %gu = call ptr @pj_union(ptr %ga, ptr %gb)
   ret ptr %gu
+iterate:
+  %itd = call ptr @pj_each(ptr %out)
+  %iterd = call ptr @pj_demand(ptr %a, ptr %itd)
+  ret ptr %iterd
 wholea:
   %wa = call ptr @pj_demand(ptr %a, ptr %top)
   %wu = call ptr @pj_union(ptr %wa, ptr %top)
@@ -222,7 +299,52 @@ emptycheck:
   %isempty = call i1 @j_is(ptr %a, ptr @pj_name_empty)
   %noargs = icmp eq i64 %arity, 0
   %empty = and i1 %isempty, %noargs
-  br i1 %empty, label %none, label %builtin
+  br i1 %empty, label %none, label %lengthcheck
+lengthcheck:
+  %islength = call i1 @j_is(ptr %a, ptr @pj_name_length)
+  %length = and i1 %islength, %noargs
+  br i1 %length, label %shallow, label %mapcheck
+shallow:
+  %sh = call ptr @pj_shallow()
+  ret ptr %sh
+mapcheck:
+  %ismap = call i1 @j_is(ptr %a, ptr @pj_name_map)
+  %map1 = and i1 %ismap, %oneargs
+  br i1 %map1, label %mapcall, label %groupcheck
+mapcall:
+  %mapd = call ptr @pj_each(ptr %argsd)
+  ret ptr %mapd
+groupcheck:
+  %isgroup = call i1 @j_is(ptr %a, ptr @pj_name_group_by)
+  %group1 = and i1 %isgroup, %oneargs
+  br i1 %group1, label %groupcall, label %sortcheck
+groupcall:
+  %gy1 = call ptr @pj_elem(ptr %out)
+  %gy = call ptr @pj_elem(ptr %gy1)
+  %gyu = call ptr @pj_union(ptr %gy, ptr %argsd)
+  %ge = call ptr @pj_each(ptr %gyu)
+  ret ptr %ge
+sortcheck:
+  %issort = call i1 @j_is(ptr %a, ptr @pj_name_sort_by)
+  %isunique = call i1 @j_is(ptr %a, ptr @pj_name_unique_by)
+  %sortlike = or i1 %issort, %isunique
+  %sort1 = and i1 %sortlike, %oneargs
+  br i1 %sort1, label %sortcall, label %extremecheck
+sortcall:
+  %sy = call ptr @pj_elem(ptr %out)
+  %su2 = call ptr @pj_union(ptr %sy, ptr %argsd)
+  %se = call ptr @pj_each(ptr %su2)
+  ret ptr %se
+extremecheck:
+  %ismin = call i1 @j_is(ptr %a, ptr @pj_name_min_by)
+  %ismax = call i1 @j_is(ptr %a, ptr @pj_name_max_by)
+  %extreme = or i1 %ismin, %ismax
+  %extreme1 = and i1 %extreme, %oneargs
+  br i1 %extreme1, label %extremecall, label %builtin
+extremecall:
+  %xu = call ptr @pj_union(ptr %out, ptr %argsd)
+  %xe = call ptr @pj_each(ptr %xu)
+  ret ptr %xe
 builtin:
   %bu2 = call ptr @pj_union(ptr %argsd, ptr %top)
   ret ptr %bu2
@@ -387,9 +509,22 @@ entry:
   %ismap = icmp eq i32 %tag, 6
   br i1 %ismap, label %map, label %scalar
 scalar:
-  %istop = icmp eq i32 %tag, 2
-  %kind = zext i1 %istop to i32
-  store i32 %kind, ptr %d
+  switch i32 %tag, label %nonekind [ i32 2, label %topkind i32 3, label %shallowkind i32 5, label %eachkind ]
+nonekind:
+  store i32 0, ptr %d
+  ret ptr %d
+topkind:
+  store i32 1, ptr %d
+  ret ptr %d
+shallowkind:
+  store i32 3, ptr %d
+  ret ptr %d
+eachkind:
+  store i32 4, ptr %d
+  %element = call ptr @j_at(ptr %demand, i64 0)
+  %elementplan = call ptr @pj_freeze(ptr %element)
+  %eachp = getelementptr %PD, ptr %d, i32 0, i32 2
+  store ptr %elementplan, ptr %eachp
   ret ptr %d
 map:
   store i32 2, ptr %d

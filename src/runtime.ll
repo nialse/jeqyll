@@ -2281,25 +2281,137 @@ entry:
   %inside = icmp ult i64 %pos, %length
   br i1 %inside, label %dispatch, label %bail
 dispatch:
+  %p = getelementptr i8, ptr %data, i64 %pos
+  %c = load i8, ptr %p
   %kind = load i32, ptr %plan
-  %none = icmp eq i32 %kind, 0
-  br i1 %none, label %skip, label %members
+  %object = icmp eq i8 %c, 123
+  %array = icmp eq i8 %c, 91
+  %ismap = icmp eq i32 %kind, 2
+  %iseach = icmp eq i32 %kind, 4
+  %isshallow = icmp eq i32 %kind, 3
+  %isnone = icmp eq i32 %kind, 0
+  %mapobject = and i1 %ismap, %object
+  %eacharray = and i1 %iseach, %array
+  %container = or i1 %object, %array
+  %shallowcontainer = and i1 %isshallow, %container
+  %c1 = or i1 %mapobject, %eacharray
+  %c2 = or i1 %c1, %shallowcontainer
+  %projectable = or i1 %c2, %isnone
+  br i1 %projectable, label %project, label %bail
+project:
+  store i64 %pos, ptr %offset
+  %v = call ptr @json_project_value(ptr %data, i64 %length, ptr %offset, ptr %plan, i32 0)
+  store i32 0, ptr @parse_depth
+  ret ptr %v
+bail:
+  ret ptr null
+}
+
+@plan_placeholder = internal constant %PD { i32 5, i32 0, ptr null, i64 0 }
+
+; A value at or after *%offset inside containers nested %depth deep, built as
+; far as %plan requires: 0 none and 5 placeholder skip it (null stands in),
+; 1 builds it in full, 2 projects an object's members, 3 keeps a container's
+; shape with placeholders, 4 projects each element of an array. Values of
+; any other type than the plan expects are built in full.
+define internal ptr @json_project_value(ptr %data, i64 %length, ptr %offset, ptr %plan, i32 %depth) {
+entry:
+  %old = load i64, ptr %offset
+  %pos = call i64 @json_space(ptr %data, i64 %length, i64 %old)
+  %inside = icmp ult i64 %pos, %length
+  br i1 %inside, label %dispatch, label %bail
+dispatch:
+  %p = getelementptr i8, ptr %data, i64 %pos
+  %c = load i8, ptr %p
+  %kind = load i32, ptr %plan
+  %deeper = add i32 %depth, 1
+  %roomy = icmp ult i32 %deeper, 9000
+  switch i32 %kind, label %full [ i32 0, label %skip i32 5, label %skip i32 2, label %mapcheck i32 3, label %shallowcheck i32 4, label %eachcheck ]
 skip:
-  %after = call i64 @json_skip(ptr %data, i64 %length, i64 %pos, i32 0)
-  %skipfailed = icmp slt i64 %after, 0
-  br i1 %skipfailed, label %bail, label %skipped
+  %after = call i64 @json_skip(ptr %data, i64 %length, i64 %pos, i32 %depth)
+  %skipbad = icmp slt i64 %after, 0
+  br i1 %skipbad, label %bail, label %skipped
 skipped:
   store i64 %after, ptr %offset
   ret ptr @value_null
-members:
-  %p = getelementptr i8, ptr %data, i64 %pos
-  %c = load i8, ptr %p
+mapcheck:
   %isobject = icmp eq i8 %c, 123
-  br i1 %isobject, label %object, label %bail
-object:
-  %v = call ptr @json_project_object(ptr %data, i64 %length, i64 %pos, ptr %offset, ptr %plan, i32 1)
+  %mapgo = and i1 %isobject, %roomy
+  br i1 %mapgo, label %map, label %full
+map:
+  %mv = call ptr @json_project_object(ptr %data, i64 %length, i64 %pos, ptr %offset, ptr %plan, i32 %deeper)
+  ret ptr %mv
+shallowcheck:
+  %sobject = icmp eq i8 %c, 123
+  %sarray = icmp eq i8 %c, 91
+  %sobjgo = and i1 %sobject, %roomy
+  %sarrgo = and i1 %sarray, %roomy
+  br i1 %sobjgo, label %map, label %shallowarray
+shallowarray:
+  br i1 %sarrgo, label %placeholders, label %full
+placeholders:
+  %pv = call ptr @json_project_array(ptr %data, i64 %length, i64 %pos, ptr %offset, ptr @plan_placeholder, i32 %deeper)
+  ret ptr %pv
+eachcheck:
+  %earray = icmp eq i8 %c, 91
+  %eachgo = and i1 %earray, %roomy
+  br i1 %eachgo, label %each, label %full
+each:
+  %elementp = getelementptr %PD, ptr %plan, i32 0, i32 2
+  %element = load ptr, ptr %elementp
+  %ev = call ptr @json_project_array(ptr %data, i64 %length, i64 %pos, ptr %offset, ptr %element, i32 %deeper)
+  ret ptr %ev
+full:
+  store i64 %pos, ptr %offset
+  store i32 %depth, ptr @parse_depth
+  %fv = call ptr @json_child(ptr %data, i64 %length, ptr %offset)
   store i32 0, ptr @parse_depth
-  ret ptr %v
+  ret ptr %fv
+bail:
+  ret ptr null
+}
+
+; An array whose '[' is at %start, nested %depth deep, each element built by
+; %element.
+define internal ptr @json_project_array(ptr %data, i64 %length, i64 %start, ptr %offset, ptr %element, i32 %depth) {
+entry:
+  %arr = call ptr @j_array()
+  %first = add i64 %start, 1
+  %i0 = call i64 @json_space(ptr %data, i64 %length, i64 %first)
+  %has0 = icmp ult i64 %i0, %length
+  br i1 %has0, label %emptycheck, label %bail
+emptycheck:
+  %p0 = getelementptr i8, ptr %data, i64 %i0
+  %c0 = load i8, ptr %p0
+  %empty = icmp eq i8 %c0, 93
+  br i1 %empty, label %emptydone, label %item
+emptydone:
+  %e1 = add i64 %i0, 1
+  store i64 %e1, ptr %offset
+  ret ptr %arr
+item:
+  %ii = phi i64 [ %i0, %emptycheck ], [ %afterc, %comma ]
+  store i64 %ii, ptr %offset
+  %v = call ptr @json_project_value(ptr %data, i64 %length, ptr %offset, ptr %element, i32 %depth)
+  %vbad = icmp eq ptr %v, null
+  br i1 %vbad, label %bail, label %push
+push:
+  call void @j_push(ptr %arr, ptr %v)
+  %after = load i64, ptr %offset
+  %si = call i64 @json_space(ptr %data, i64 %length, i64 %after)
+  %shas = icmp ult i64 %si, %length
+  br i1 %shas, label %sepbyte, label %bail
+sepbyte:
+  %sp = getelementptr i8, ptr %data, i64 %si
+  %sc = load i8, ptr %sp
+  switch i8 %sc, label %bail [ i8 44, label %comma i8 93, label %close ]
+comma:
+  %afterc = add i64 %si, 1
+  br label %item
+close:
+  %end = add i64 %si, 1
+  store i64 %end, ptr %offset
+  ret ptr %arr
 bail:
   ret ptr null
 }
@@ -2394,12 +2506,24 @@ value:
 lookup:
   %kp = getelementptr i8, ptr %data, i64 %ks
   %klen = sub i64 %ke, %ks
-  %child = call ptr @json_plan_member(ptr %plan, ptr %kp, i64 %klen)
-  %unplanned = icmp eq ptr %child, null
+  %plankind = load i32, ptr %plan
+  %shallowobject = icmp eq i32 %plankind, 3
+  br i1 %shallowobject, label %placeholdermember, label %memberlookup
+placeholdermember:
+  br label %childkind
+memberlookup:
+  %found = call ptr @json_plan_member(ptr %plan, ptr %kp, i64 %klen)
+  %unplanned = icmp eq ptr %found, null
   br i1 %unplanned, label %skipvalue, label %childkind
 childkind:
+  %child = phi ptr [ @plan_placeholder, %placeholdermember ], [ %found, %memberlookup ]
   %ckind = load i32, ptr %child
-  switch i32 %ckind, label %fullvalue [ i32 0, label %skipvalue i32 2, label %nestedcheck ]
+  %cnone = icmp eq i32 %ckind, 0
+  br i1 %cnone, label %skipvalue, label %projectvalue
+projectvalue:
+  store i64 %vi, ptr %offset
+  %pv = call ptr @json_project_value(ptr %data, i64 %length, ptr %offset, ptr %child, i32 %depth)
+  br label %built
 skipvalue:
   %svp = getelementptr i8, ptr %data, i64 %vi
   %svc = load i8, ptr %svp
@@ -2429,25 +2553,8 @@ skipcheck:
   %skipped = phi i64 [ %skippedstring, %skipstring ], [ %skippednumber, %skipnumber ], [ %skippedliteral, %skipliteral ], [ %skippedgeneral, %skipcontainer ]
   %skipbad = icmp slt i64 %skipped, 0
   br i1 %skipbad, label %bail, label %separator
-nestedcheck:
-  %vp = getelementptr i8, ptr %data, i64 %vi
-  %vc = load i8, ptr %vp
-  %nestedobject = icmp eq i8 %vc, 123
-  %deeper = add i32 %depth, 1
-  %shallow = icmp ult i32 %deeper, 9000
-  %nested = and i1 %nestedobject, %shallow
-  br i1 %nested, label %nestedvalue, label %fullvalue
-nestedvalue:
-  %nv = call ptr @json_project_object(ptr %data, i64 %length, i64 %vi, ptr %offset, ptr %child, i32 %deeper)
-  br label %built
-fullvalue:
-  store i64 %vi, ptr %offset
-  store i32 %depth, ptr @parse_depth
-  %fv = call ptr @json_child(ptr %data, i64 %length, ptr %offset)
-  store i32 0, ptr @parse_depth
-  br label %built
 built:
-  %bv = phi ptr [ %nv, %nestedvalue ], [ %fv, %fullvalue ]
+  %bv = phi ptr [ %pv, %projectvalue ]
   %bfailed = icmp eq ptr %bv, null
   br i1 %bfailed, label %bail, label %insert
 insert:
