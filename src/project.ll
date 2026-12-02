@@ -474,3 +474,16 @@ freeze:
 none:
   ret ptr null
 }
+
+; True when the program is exactly `.`.
+define i1 @j_program_identity(ptr %ast) {
+entry:
+  %absent = icmp eq ptr %ast, null
+  br i1 %absent, label %no, label %check
+check:
+  %kind = load i32, ptr %ast
+  %identity = icmp eq i32 %kind, 1
+  ret i1 %identity
+no:
+  ret i1 false
+}

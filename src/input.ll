@@ -10,6 +10,11 @@
 @j_parse_error_path = external global ptr
 @in_scratch_data = internal global ptr null
 @in_plan = internal global ptr null
+@in_format = internal global ptr null
+@in_format_flags = internal global i32 0
+; Returned instead of a value when the reader has already written the next
+; input, formatted, into the buffer given to j_input_format.
+@j_input_formatted = global %IV zeroinitializer
 @j_parse_newline = external global i1
 @in_scratch_cap = internal global i64 0
 @mtrt_errno_EINTR = external constant i32
@@ -62,6 +67,7 @@ declare ptr @j_object()
 declare void @j_put(ptr, ptr, ptr)
 declare ptr @j_parse(ptr, i64, ptr)
 declare ptr @j_parse_project(ptr, i64, ptr, ptr)
+declare i64 @j_reformat(ptr, i64, i64, ptr, i32)
 declare ptr @j_dump(ptr, i32)
 declare void @j_fail(ptr)
 declare void @j_copy(ptr, ptr, i64)
@@ -231,6 +237,15 @@ done:
 
 ; Restricts top-level values read from mapped files to the members named by
 ; a projection plan (see project.ll); null parses every value in full.
+; Top-level values from mapped files are written, formatted for output, into
+; %buffer ({ ptr, i64, i64 }) and returned as @j_input_formatted when they
+; can be; null turns this off. %flags: 1 for indented output.
+define void @j_input_format(ptr %buffer, i32 %flags) {
+  store ptr %buffer, ptr @in_format
+  store i32 %flags, ptr @in_format_flags
+  ret void
+}
+
 define void @j_input_project(ptr %plan) {
   store ptr %plan, ptr @in_plan
   ret void
@@ -1392,6 +1407,24 @@ mdparse:
   %mdslice = getelementptr i8, ptr %mdbuf, i64 %mdpos
   %mdlen = sub i64 %mdend, %mdpos
   store i1 false, ptr @j_parse_newline
+  %mdformat = load ptr, ptr @in_format
+  %mdformatting = icmp ne ptr %mdformat, null
+  br i1 %mdformatting, label %mdtryformat, label %mdplancheck
+mdtryformat:
+  %mdflenp = getelementptr { ptr, i64, i64 }, ptr %mdformat, i32 0, i32 1
+  store i64 0, ptr %mdflenp
+  %mdfflags = load i32, ptr @in_format_flags
+  %mdfused = call i64 @j_reformat(ptr %mdslice, i64 %mdlen, i64 0, ptr %mdformat, i32 %mdfflags)
+  %mdfok = icmp sge i64 %mdfused, 0
+  br i1 %mdfok, label %mdformatted, label %mdformatfail
+mdformatted:
+  store i64 %mdfused, ptr %ndoff
+  br label %mdgot
+mdformatfail:
+  store i64 0, ptr %mdflenp
+  store i1 false, ptr @j_parse_newline
+  br label %mdplancheck
+mdplancheck:
   %mdplan = load ptr, ptr @in_plan
   %mdplanned = icmp ne ptr %mdplan, null
   br i1 %mdplanned, label %mdproject, label %mdfull
@@ -1409,7 +1442,7 @@ mdfull:
   %mdfval = call ptr @j_parse(ptr %mdslice, i64 %mdlen, ptr %ndoff)
   br label %mdgot
 mdgot:
-  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ]
+  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ], [ @j_input_formatted, %mdformatted ]
   %mdok = icmp ne ptr %mdval, null
   br i1 %mdok, label %mdused, label %ndrestore
 mdused:

@@ -155,6 +155,11 @@ declare void @j_collect_start()
 declare ptr @j_gc_value(ptr)
 declare ptr @j_input_new(ptr, i32)
 declare void @j_input_project(ptr)
+declare void @j_input_format(ptr, i32)
+declare ptr @j_alloc_permanent(i64)
+declare i1 @j_program_identity(ptr)
+@j_input_formatted = external global %V
+@cli_format_buf = internal global ptr null
 declare ptr @j_project_plan(ptr, ptr, i64, i32)
 declare ptr @j_input_next(ptr)
 declare void @j_input_defer(ptr, i1)
@@ -730,6 +735,35 @@ advance:
   br label %loop
 done:
   ret ptr %obj
+}
+
+; cli_emit for an input the reader has already formatted (see j_input_format):
+; the same suffix handling, and the -e status from the value's first byte.
+define internal void @cli_emit_formatted() {
+entry:
+  %buf = load ptr, ptr @cli_format_buf
+  %data = load ptr, ptr %buf
+  %lenp = getelementptr { ptr, i64, i64 }, ptr %buf, i32 0, i32 1
+  %len = load i64, ptr %lenp
+  call void @cli_write(i32 1, ptr %data, i64 %len)
+  %flags = load i32, ptr @cli_flags
+  %joinbit = and i32 %flags, 32
+  %join = icmp ne i32 %joinbit, 0
+  br i1 %join, label %status, label %newline
+newline:
+  %zb = and i32 %flags, 2048
+  %iszero = icmp ne i32 %zb, 0
+  %sep = select i1 %iszero, ptr @c_zero, ptr @c_nl
+  call void @cli_write(i32 1, ptr %sep, i64 1)
+  br label %status
+status:
+  %first = load i8, ptr %data
+  %isnull = icmp eq i8 %first, 110
+  %isfalse = icmp eq i8 %first, 102
+  %falsy = or i1 %isnull, %isfalse
+  %code = zext i1 %falsy to i32
+  store i32 %code, ptr @cli_last
+  ret void
 }
 
 define internal void @cli_emit(ptr %v) {
@@ -1525,6 +1559,22 @@ setinputs:
   store ptr %reader, ptr @cli_reader
   %plan = call ptr @j_project_plan(ptr %ast, ptr %source, i64 %sourcelen, i32 %flags)
   call void @j_input_project(ptr %plan)
+  %identityprogram = call i1 @j_program_identity(ptr %ast)
+  %fmtblock = and i32 %flags, 22421
+  %fmtplain = icmp eq i32 %fmtblock, 0
+  %fmtinput = xor i1 %nullinput, true
+  %fmt1 = and i1 %identityprogram, %fmtplain
+  %fmtok = and i1 %fmt1, %fmtinput
+  br i1 %fmtok, label %formatsetup, label %formatdone
+formatsetup:
+  %fmtbuf = call ptr @j_alloc_permanent(i64 24)
+  store ptr %fmtbuf, ptr @cli_format_buf
+  %compactbit = and i32 %flags, 8
+  %indented = icmp eq i32 %compactbit, 0
+  %fmtflags = zext i1 %indented to i32
+  call void @j_input_format(ptr %fmtbuf, i32 %fmtflags)
+  br label %formatdone
+formatdone:
   %iterator = alloca ptr
   call void @j_collect_start()
   br i1 %nullinput, label %nullvalue, label %runloop
@@ -1563,6 +1613,12 @@ inputerror:
 evaluate:
   %inputval = phi ptr [ %nullval, %nullvalue ], [ %in, %runnext ]
   store i32 0, ptr @cli_exit_code
+  %preformatted = icmp eq ptr %inputval, @j_input_formatted
+  br i1 %preformatted, label %emitformatted, label %evaluatenormal
+emitformatted:
+  call void @cli_emit_formatted()
+  br label %continue
+evaluatenormal:
   call void @j_iter_into(ptr %iterator, ptr %ast, ptr %inputval, ptr %env)
   br label %resultloop
 resultloop:
