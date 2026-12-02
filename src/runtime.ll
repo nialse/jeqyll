@@ -2304,7 +2304,7 @@ failed:
 ; diagnostics come from the ordinary parser.
 
 %PD = type { i32, i32, ptr, i64 }
-%PE = type { ptr, i64, ptr }
+%PE = type { ptr, i64, ptr, ptr }
 
 define ptr @j_parse_project(ptr %data, i64 %length, ptr %offset, ptr %plan) {
 entry:
@@ -2483,9 +2483,7 @@ advance:
   %next = add i64 %i, 1
   br label %loop
 found:
-  %childp = getelementptr %PE, ptr %e, i32 0, i32 2
-  %child = load ptr, ptr %childp
-  ret ptr %child
+  ret ptr %e
 missing:
   ret ptr null
 }
@@ -2544,11 +2542,18 @@ lookup:
 placeholdermember:
   br label %childkind
 memberlookup:
-  %found = call ptr @json_plan_member(ptr %plan, ptr %kp, i64 %klen)
-  %unplanned = icmp eq ptr %found, null
-  br i1 %unplanned, label %skipvalue, label %childkind
+  %foundentry = call ptr @json_plan_member(ptr %plan, ptr %kp, i64 %klen)
+  %unplanned = icmp eq ptr %foundentry, null
+  br i1 %unplanned, label %skipvalue, label %plannedmember
+plannedmember:
+  %foundchildp = getelementptr %PE, ptr %foundentry, i32 0, i32 2
+  %found = load ptr, ptr %foundchildp
+  %foundkeyp = getelementptr %PE, ptr %foundentry, i32 0, i32 3
+  %foundkey = load ptr, ptr %foundkeyp
+  br label %childkind
 childkind:
-  %child = phi ptr [ @plan_placeholder, %placeholdermember ], [ %found, %memberlookup ]
+  %child = phi ptr [ @plan_placeholder, %placeholdermember ], [ %found, %plannedmember ]
+  %sharedkey = phi ptr [ null, %placeholdermember ], [ %foundkey, %plannedmember ]
   %ckind = load i32, ptr %child
   %cnone = icmp eq i32 %ckind, 0
   br i1 %cnone, label %skipvalue, label %projectvalue
@@ -2590,13 +2595,19 @@ built:
   %bfailed = icmp eq ptr %bv, null
   br i1 %bfailed, label %bail, label %insert
 insert:
+  %hasshared = icmp ne ptr %sharedkey, null
+  br i1 %hasshared, label %insertkey, label %copykey
+copykey:
   %kavail = sub i64 %length, %ks
-  %keyvalue = call ptr @json_str_copy(ptr %kp, i64 %klen, i64 %kavail)
+  %copiedkey = call ptr @json_str_copy(ptr %kp, i64 %klen, i64 %kavail)
+  br label %insertkey
+insertkey:
+  %keyvalue = phi ptr [ %sharedkey, %insert ], [ %copiedkey, %copykey ]
   call void @json_object_add(ptr %obj, ptr %keyvalue, ptr %bv, ptr %filter)
   %afterbuilt = load i64, ptr %offset
   br label %separator
 separator:
-  %si0 = phi i64 [ %skipped, %skipcheck ], [ %afterbuilt, %insert ]
+  %si0 = phi i64 [ %skipped, %skipcheck ], [ %afterbuilt, %insertkey ]
   %si = call i64 @json_space_padded(ptr %data, i64 %si0)
   %shas = icmp ult i64 %si, %length
   br i1 %shas, label %sepbyte, label %bail
@@ -2671,15 +2682,16 @@ vecbody:
   %vc = icmp ult <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
   %vqs = or <16 x i1> %vq, %vs
   %vany = or <16 x i1> %vqs, %vc
-  %bits = bitcast <16 x i1> %vany to i16
-  %none = icmp eq i16 %bits, 0
+  %bits16 = bitcast <16 x i1> %vany to i16
+  %bits = zext i16 %bits16 to i32
+  %none = icmp eq i32 %bits, 0
   br i1 %none, label %vecnext, label %hit
 vecnext:
   %inext = add i64 %i, 16
   br label %vecloop
 hit:
-  %idx16 = call i16 @llvm.cttz.i16(i16 %bits, i1 true)
-  %idx = zext i16 %idx16 to i64
+  %idx32 = call i32 @llvm.cttz.i32(i32 %bits, i1 true)
+  %idx = zext i32 %idx32 to i64
   %at = add i64 %i, %idx
   %ap = getelementptr i8, ptr %data, i64 %at
   %ac = load i8, ptr %ap
@@ -2953,8 +2965,7 @@ value:
   %vstack = phi i64 [ 0, %entry ], [ %kstack, %keycolon ], [ %astack, %arraycomma ], [ %pushedarray, %arrayopen ]
   %vd = phi i32 [ 0, %entry ], [ %kd, %keycolon ], [ %ad, %arraycomma ], [ %pushedd, %arrayopen ]
   %vi = call i64 @json_space_padded(ptr %data, i64 %vi0)
-  %vhas = icmp ult i64 %vi, %length
-  br i1 %vhas, label %dispatch, label %bad
+  br label %dispatch
 dispatch:
   %p = getelementptr i8, ptr %data, i64 %vi
   %c = load i8, ptr %p
@@ -3020,8 +3031,7 @@ objectpush:
   %od = add i32 %vd, 1
   %o1 = add i64 %vi, 1
   %oi = call i64 @json_space_padded(ptr %data, i64 %o1)
-  %ohas = icmp ult i64 %oi, %length
-  br i1 %ohas, label %ofirst, label %bad
+  br label %ofirst
 ofirst:
   %op = getelementptr i8, ptr %data, i64 %oi
   %oc = load i8, ptr %op
@@ -3045,8 +3055,7 @@ keystring:
   br i1 %kbad, label %bad, label %keyspace
 keyspace:
   %ci = call i64 @json_space_padded(ptr %data, i64 %ke)
-  %chas = icmp ult i64 %ci, %length
-  br i1 %chas, label %keycolonbyte, label %bad
+  br label %keycolonbyte
 keycolonbyte:
   %cp = getelementptr i8, ptr %data, i64 %ci
   %cc = load i8, ptr %cp
@@ -3063,8 +3072,7 @@ arraypush:
   %pushedd = add i32 %vd, 1
   %a1 = add i64 %vi, 1
   %ai = call i64 @json_space_padded(ptr %data, i64 %a1)
-  %ahas = icmp ult i64 %ai, %length
-  br i1 %ahas, label %afirstbyte, label %bad
+  br label %afirstbyte
 afirstbyte:
   %ap = getelementptr i8, ptr %data, i64 %ai
   %ac = load i8, ptr %ap
@@ -3085,8 +3093,7 @@ after:
   br i1 %top, label %done, label %separator
 separator:
   %si = call i64 @json_space_padded(ptr %data, i64 %afi)
-  %shas = icmp ult i64 %si, %length
-  br i1 %shas, label %sepbyte, label %bad
+  br label %sepbyte
 sepbyte:
   %sp = getelementptr i8, ptr %data, i64 %si
   %sc = load i8, ptr %sp
@@ -3097,8 +3104,7 @@ objectsep:
 objectcomma:
   %oc1 = add i64 %si, 1
   %objnext = call i64 @json_space_padded(ptr %data, i64 %oc1)
-  %onhas = icmp ult i64 %objnext, %length
-  br i1 %onhas, label %key, label %bad
+  br label %key
 objectclose:
   %ocl = add i64 %si, 1
   br label %pop

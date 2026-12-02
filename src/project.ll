@@ -13,13 +13,14 @@
 ; The result is frozen into permanent storage as a %PD tree for the parser:
 ; { i32 kind (0 none, 1 top, 2 members, 3 shallow, 4 each), i32 count,
 ;   ptr entries (for each: the element plan), i64 mask },
-; each entry { ptr name bytes, i64 name length, ptr child %PD }; bit n of the
+; each entry { ptr name bytes, i64 name length, ptr child %PD, ptr name as a
+; permanent string value shared by every projected object }; bit n of the
 ; mask is set when some member name has a length congruent to n modulo 64.
 
 %V = type { i32, i32, double, i64, i64, ptr, ptr }
 %N = type { i32, i32, ptr, ptr, ptr, ptr, ptr, i64, i64 }
 %PD = type { i32, i32, ptr, i64 }
-%PE = type { ptr, i64, ptr }
+%PE = type { ptr, i64, ptr, ptr }
 
 @pj_word_input = private constant [6 x i8] c"input\00"
 @pj_word_inputs = private constant [7 x i8] c"inputs\00"
@@ -535,9 +536,9 @@ map:
   %countp = getelementptr %PD, ptr %d, i32 0, i32 1
   %n32 = trunc i64 %n to i32
   store i32 %n32, ptr %countp
-  %bytes = mul i64 %n, 24
+  %bytes = mul i64 %n, 32
   %nonzero = icmp eq i64 %bytes, 0
-  %allocbytes = select i1 %nonzero, i64 24, i64 %bytes
+  %allocbytes = select i1 %nonzero, i64 32, i64 %bytes
   %entries = call ptr @j_alloc_permanent(i64 %allocbytes)
   %entriesp = getelementptr %PD, ptr %d, i32 0, i32 2
   store ptr %entries, ptr %entriesp
@@ -556,9 +557,15 @@ body:
   %kdp = getelementptr %V, ptr %k, i32 0, i32 5
   %klen = load i64, ptr %klp
   %kdata = load ptr, ptr %kdp
-  %kcopylen = add i64 %klen, 1
-  %kcopy = call ptr @j_alloc_permanent(i64 %kcopylen)
+  %kvaluelen = add i64 %klen, 49
+  %kvalue = call ptr @j_alloc_permanent(i64 %kvaluelen)
+  store i32 4, ptr %kvalue
+  %kcopy = getelementptr i8, ptr %kvalue, i64 48
   call void @j_copy(ptr %kcopy, ptr %kdata, i64 %klen)
+  %kvlenp = getelementptr %V, ptr %kvalue, i32 0, i32 3
+  %kvdatap = getelementptr %V, ptr %kvalue, i32 0, i32 5
+  store i64 %klen, ptr %kvlenp
+  store ptr %kcopy, ptr %kvdatap
   %child = call ptr @pj_freeze(ptr %v)
   %e = getelementptr %PE, ptr %entries, i64 %i
   %enamep = getelementptr %PE, ptr %e, i32 0, i32 0
@@ -567,6 +574,8 @@ body:
   store ptr %kcopy, ptr %enamep
   store i64 %klen, ptr %elenp
   store ptr %child, ptr %echildp
+  %evaluep = getelementptr %PE, ptr %e, i32 0, i32 3
+  store ptr %kvalue, ptr %evaluep
   %maskp = getelementptr %PD, ptr %d, i32 0, i32 3
   %mask = load i64, ptr %maskp
   %lenbit = and i64 %klen, 63
