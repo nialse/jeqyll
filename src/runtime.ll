@@ -969,18 +969,49 @@ done:
   ret i64 %i
 }
 
-define i64 @strlen(ptr %string) noinline optnone {
+; Word-at-a-time after aligning the pointer; aligned eight-byte loads never
+; cross into the next page. "no-builtins" keeps the loops from being turned
+; back into a call to strlen itself.
+define i64 @strlen(ptr %string) noinline #0 {
 entry:
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %entry ], [ %next, %loop ]
-  %p = getelementptr i8, ptr %string, i64 %i
-  %b = load i8, ptr %p
-  %next = add i64 %i, 1
-  %end = icmp eq i8 %b, 0
-  br i1 %end, label %done, label %loop
-done:
-  ret i64 %i
+  %address = ptrtoint ptr %string to i64
+  %misalign = and i64 %address, 7
+  %aligned = icmp eq i64 %misalign, 0
+  br i1 %aligned, label %words, label %head
+head:
+  %hi = phi i64 [ 0, %entry ], [ %hnext, %hstep ]
+  %hp = getelementptr i8, ptr %string, i64 %hi
+  %hb = load i8, ptr %hp
+  %hend = icmp eq i8 %hb, 0
+  br i1 %hend, label %headdone, label %hstep
+hstep:
+  %hnext = add i64 %hi, 1
+  %haddr = add i64 %address, %hnext
+  %hmis = and i64 %haddr, 7
+  %hal = icmp eq i64 %hmis, 0
+  br i1 %hal, label %wordsfrom, label %head
+headdone:
+  ret i64 %hi
+wordsfrom:
+  br label %words
+words:
+  %wi = phi i64 [ 0, %entry ], [ %hnext, %wordsfrom ], [ %wnext, %wstep ]
+  %wp = getelementptr i8, ptr %string, i64 %wi
+  %w = load i64, ptr %wp, align 8
+  %sub = sub i64 %w, 72340172838076673
+  %notw = xor i64 %w, -1
+  %and1 = and i64 %sub, %notw
+  %zero = and i64 %and1, -9187201950435737472
+  %found = icmp ne i64 %zero, 0
+  br i1 %found, label %locate, label %wstep
+wstep:
+  %wnext = add i64 %wi, 8
+  br label %words
+locate:
+  %bit = call i64 @llvm.cttz.i64(i64 %zero, i1 true)
+  %byte = lshr i64 %bit, 3
+  %result = add i64 %wi, %byte
+  ret i64 %result
 }
 
 define ptr @j_str(ptr %bytes, i64 %length) {
@@ -3085,6 +3116,7 @@ stop:
 }
 
 declare i16 @llvm.cttz.i16(i16, i1)
+declare i64 @llvm.cttz.i64(i64, i1)
 declare i64 @llvm.fshl.i64(i64, i64, i64)
 declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 
