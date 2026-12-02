@@ -4171,8 +4171,8 @@ entry:
   %sized = and i1 %some, %few
   br i1 %sized, label %chunks, label %no
 chunks:
-  %ci = phi i64 [ %dstart, %entry ], [ %cnext, %chunk ]
-  %acc = phi i64 [ 0, %entry ], [ %accnext, %chunk ]
+  %ci = phi i64 [ %dstart, %entry ], [ %cnext, %combine ]
+  %acc = phi i64 [ 0, %entry ], [ %accnext, %combine ]
   %cleft = sub i64 %end, %ci
   %cfull = icmp uge i64 %cleft, 8
   br i1 %cfull, label %chunk, label %tail
