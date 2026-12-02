@@ -9,12 +9,13 @@
 ; projected at all, nor are raw, slurped, sequence or streamed inputs.
 ;
 ; The result is frozen into permanent storage as a %PD tree for the parser:
-; { i32 kind (0 none, 1 top, 2 members), i32 count, ptr entries }, each entry
-; { ptr name bytes, i64 name length, ptr child %PD }.
+; { i32 kind (0 none, 1 top, 2 members), i32 count, ptr entries, i64 mask },
+; each entry { ptr name bytes, i64 name length, ptr child %PD }; bit n of the
+; mask is set when some member name has a length congruent to n modulo 64.
 
 %V = type { i32, i32, double, i64, i64, ptr, ptr }
 %N = type { i32, i32, ptr, ptr, ptr, ptr, ptr, i64, i64 }
-%PD = type { i32, i32, ptr }
+%PD = type { i32, i32, ptr, i64 }
 %PE = type { ptr, i64, ptr }
 
 @pj_word_input = private constant [6 x i8] c"input\00"
@@ -381,7 +382,7 @@ no:
 
 define internal ptr @pj_freeze(ptr %demand) {
 entry:
-  %d = call ptr @j_alloc_permanent(i64 16)
+  %d = call ptr @j_alloc_permanent(i64 24)
   %tag = call i32 @pj_tag(ptr %demand)
   %ismap = icmp eq i32 %tag, 6
   br i1 %ismap, label %map, label %scalar
@@ -431,6 +432,12 @@ body:
   store ptr %kcopy, ptr %enamep
   store i64 %klen, ptr %elenp
   store ptr %child, ptr %echildp
+  %maskp = getelementptr %PD, ptr %d, i32 0, i32 3
+  %mask = load i64, ptr %maskp
+  %lenbit = and i64 %klen, 63
+  %bit = shl i64 1, %lenbit
+  %newmask = or i64 %mask, %bit
+  store i64 %newmask, ptr %maskp
   %next = add i64 %i, 1
   br label %loop
 finish:

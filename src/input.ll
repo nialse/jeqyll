@@ -10,6 +10,7 @@
 @j_parse_error_path = external global ptr
 @in_scratch_data = internal global ptr null
 @in_plan = internal global ptr null
+@j_parse_newline = external global i1
 @in_scratch_cap = internal global i64 0
 @mtrt_errno_EINTR = external constant i32
 @in_dash = private constant [2 x i8] c"-\00"
@@ -1390,6 +1391,7 @@ mdparse:
   store ptr %mdp0, ptr %ndolep
   %mdslice = getelementptr i8, ptr %mdbuf, i64 %mdpos
   %mdlen = sub i64 %mdend, %mdpos
+  store i1 false, ptr @j_parse_newline
   %mdplan = load ptr, ptr @in_plan
   %mdplanned = icmp ne ptr %mdplan, null
   br i1 %mdplanned, label %mdproject, label %mdfull
@@ -1432,7 +1434,13 @@ mdboundary:
   %mdws = or i1 %mdw1, %mdw2
   br i1 %mdws, label %mdaccept, label %ndrestore
 mdaccept:
-  %mdlines = call i64 @in_count_lines(ptr %mdslice, i64 %mdcount)
+  %mdspans = load i1, ptr @j_parse_newline
+  br i1 %mdspans, label %mdcountlines, label %mdcounted
+mdcountlines:
+  %mdcountedlines = call i64 @in_count_lines(ptr %mdslice, i64 %mdcount)
+  br label %mdcounted
+mdcounted:
+  %mdlines = phi i64 [ 0, %mdaccept ], [ %mdcountedlines, %mdcountlines ]
   %mdhaslines = icmp ne i64 %mdlines, 0
   %mdlinep = getelementptr %Input, ptr %reader, i32 0, i32 8
   %mdcolp = getelementptr %Input, ptr %reader, i32 0, i32 9
@@ -1812,22 +1820,56 @@ outer:
   %ofits = icmp ule i64 %oroom, %length
   br i1 %ofits, label %inner, label %loop
 inner:
-  %ii = phi i64 [ %oi, %outer ], [ %inext, %innerbody ]
-  %iblocks = phi i32 [ 0, %outer ], [ %iblocksnext, %innerbody ]
-  %iacc = phi <16 x i8> [ zeroinitializer, %outer ], [ %iaccnext, %innerbody ]
+  %ii = phi i64 [ %oi, %outer ], [ %inext, %innernext ]
+  %iblocks = phi i32 [ 0, %outer ], [ %iblocksnext, %innernext ]
+  %iacc = phi <16 x i8> [ zeroinitializer, %outer ], [ %iaccnext, %innernext ]
   %ilimit = add i64 %ii, 16
   %ifits = icmp ule i64 %ilimit, %length
   %iroom = icmp ult i32 %iblocks, 255
   %igo = and i1 %ifits, %iroom
   br i1 %igo, label %innerbody, label %fold
 innerbody:
+  %quad = add i64 %ii, 64
+  %quadfits = icmp ule i64 %quad, %length
+  %quadroom = icmp ult i32 %iblocks, 252
+  %quadgo = and i1 %quadfits, %quadroom
+  br i1 %quadgo, label %quadbody, label %singlebody
+quadbody:
+  %qp0 = getelementptr i8, ptr %data, i64 %ii
+  %qp1 = getelementptr i8, ptr %qp0, i64 16
+  %qp2 = getelementptr i8, ptr %qp0, i64 32
+  %qp3 = getelementptr i8, ptr %qp0, i64 48
+  %q0 = load <16 x i8>, ptr %qp0, align 1
+  %q1 = load <16 x i8>, ptr %qp1, align 1
+  %q2 = load <16 x i8>, ptr %qp2, align 1
+  %q3 = load <16 x i8>, ptr %qp3, align 1
+  %e0 = icmp eq <16 x i8> %q0, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %e1 = icmp eq <16 x i8> %q1, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %e2 = icmp eq <16 x i8> %q2, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %e3 = icmp eq <16 x i8> %q3, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %z0 = zext <16 x i1> %e0 to <16 x i8>
+  %z1 = zext <16 x i1> %e1 to <16 x i8>
+  %z2 = zext <16 x i1> %e2 to <16 x i8>
+  %z3 = zext <16 x i1> %e3 to <16 x i8>
+  %s01 = add <16 x i8> %z0, %z1
+  %s23 = add <16 x i8> %z2, %z3
+  %s0123 = add <16 x i8> %s01, %s23
+  %qacc = add <16 x i8> %iacc, %s0123
+  %qblocks = add i32 %iblocks, 4
+  br label %innernext
+singlebody:
   %vp = getelementptr i8, ptr %data, i64 %ii
   %v = load <16 x i8>, ptr %vp, align 1
   %vlf = icmp eq <16 x i8> %v, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
   %vone = zext <16 x i1> %vlf to <16 x i8>
-  %iaccnext = add <16 x i8> %iacc, %vone
-  %iblocksnext = add i32 %iblocks, 1
-  %inext = add i64 %ii, 16
+  %sacc = add <16 x i8> %iacc, %vone
+  %sblocks = add i32 %iblocks, 1
+  br label %innernext
+innernext:
+  %iaccnext = phi <16 x i8> [ %qacc, %quadbody ], [ %sacc, %singlebody ]
+  %iblocksnext = phi i32 [ %qblocks, %quadbody ], [ %sblocks, %singlebody ]
+  %step = phi i64 [ 64, %quadbody ], [ 16, %singlebody ]
+  %inext = add i64 %ii, %step
   br label %inner
 fold:
   %wide = zext <16 x i8> %iacc to <16 x i64>
