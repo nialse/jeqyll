@@ -1414,11 +1414,17 @@ mdaccept:
   %mdline = load i64, ptr %mdlinep
   %mdnewline = add i64 %mdline, %mdlines
   store i64 %mdnewline, ptr %mdlinep
+  br i1 %mdhaslines, label %mdtailcol, label %mdplaincol
+mdtailcol:
+  %mdtailv = call i64 @in_tail_column(ptr %mdslice, i64 %mdcount)
+  store i64 %mdtailv, ptr %mdcolp
+  br label %mdfinish
+mdplaincol:
   %mdcol = load i64, ptr %mdcolp
-  %mdplaincol = add i64 %mdcol, %mdcount
-  %mdtailcol = call i64 @in_tail_column(ptr %mdslice, i64 %mdcount)
-  %mdnewcol = select i1 %mdhaslines, i64 %mdtailcol, i64 %mdplaincol
-  store i64 %mdnewcol, ptr %mdcolp
+  %mdplain = add i64 %mdcol, %mdcount
+  store i64 %mdplain, ptr %mdcolp
+  br label %mdfinish
+mdfinish:
   store i64 %mdnext, ptr %mdposp
   br label %nddone
 ndline:
@@ -1495,7 +1501,7 @@ ndall:
   store i64 0, ptr %ndcolp3
   br label %nddone
 nddone:
-  %ndresult = phi ptr [ %ndval, %ndthrough ], [ %ndval, %ndall ], [ %mdval, %mdaccept ]
+  %ndresult = phi ptr [ %ndval, %ndthrough ], [ %ndval, %ndall ], [ %mdval, %mdfinish ]
   br label %returned
 ndrestore:
   %ndle1 = load ptr, ptr %ndole
@@ -1769,16 +1775,47 @@ finish:
   ret ptr null
 }
 
+; Counts line feeds sixteen bytes at a time; lane counters are folded every
+; 255 blocks so the byte lanes cannot wrap.
 define internal i64 @in_count_lines(ptr %data, i64 %length) {
 entry:
-  br label %loop
+  br label %outer
+outer:
+  %oi = phi i64 [ 0, %entry ], [ %ii, %fold ]
+  %ocount = phi i64 [ 0, %entry ], [ %folded, %fold ]
+  %oroom = add i64 %oi, 16
+  %ofits = icmp ule i64 %oroom, %length
+  br i1 %ofits, label %inner, label %loop
+inner:
+  %ii = phi i64 [ %oi, %outer ], [ %inext, %innerbody ]
+  %iblocks = phi i32 [ 0, %outer ], [ %iblocksnext, %innerbody ]
+  %iacc = phi <16 x i8> [ zeroinitializer, %outer ], [ %iaccnext, %innerbody ]
+  %ilimit = add i64 %ii, 16
+  %ifits = icmp ule i64 %ilimit, %length
+  %iroom = icmp ult i32 %iblocks, 255
+  %igo = and i1 %ifits, %iroom
+  br i1 %igo, label %innerbody, label %fold
+innerbody:
+  %vp = getelementptr i8, ptr %data, i64 %ii
+  %v = load <16 x i8>, ptr %vp, align 1
+  %vlf = icmp eq <16 x i8> %v, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %vone = zext <16 x i1> %vlf to <16 x i8>
+  %iaccnext = add <16 x i8> %iacc, %vone
+  %iblocksnext = add i32 %iblocks, 1
+  %inext = add i64 %ii, 16
+  br label %inner
+fold:
+  %wide = zext <16 x i8> %iacc to <16 x i64>
+  %part = call i64 @llvm.vector.reduce.add.v16i64(<16 x i64> %wide)
+  %folded = add i64 %ocount, %part
+  br label %outer
 loop:
-  %i = phi i64 [ 0, %entry ], [ %next, %body ]
-  %count = phi i64 [ 0, %entry ], [ %sum, %body ]
+  %i = phi i64 [ %oi, %outer ], [ %next, %body ]
+  %count = phi i64 [ %ocount, %outer ], [ %sum, %body ]
   %done = icmp uge i64 %i, %length
-  %p = getelementptr i8, ptr %data, i64 %i
   br i1 %done, label %exit, label %body
 body:
+  %p = getelementptr i8, ptr %data, i64 %i
   %c = load i8, ptr %p
   %lf = icmp eq i8 %c, 10
   %one = zext i1 %lf to i64
@@ -1788,6 +1825,8 @@ body:
 exit:
   ret i64 %count
 }
+
+declare i64 @llvm.vector.reduce.add.v16i64(<16 x i64>)
 
 ; Column after the last line feed in a span known to contain one.
 define internal i64 @in_tail_column(ptr %data, i64 %length) {

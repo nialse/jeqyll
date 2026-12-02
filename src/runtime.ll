@@ -135,33 +135,9 @@ sizecheck:
   store i64 %newpressure, ptr @j_gc_pressure
   %left = load i64, ptr @arena_left
   %enough = icmp ule i64 %size, %left
-  br i1 %enough, label %allocate, label %map
-map:
-  %needed = add i64 %size, 32
-  %large = icmp ugt i64 %needed, 16777216
-  %pageplus = add i64 %needed, 4095
-  %pages = and i64 %pageplus, -4096
-  %mapsize = select i1 %large, i64 %pages, i64 16777216
-  %address = call i64 @mmap(i64 0, i64 %mapsize, i32 3, i32 34, i32 -1, i64 0)
-  %bad = icmp slt i64 %address, 0
-  br i1 %bad, label %failure, label %mapped
-failure:
-  %ignored = call i64 @write(i32 2, ptr @error_memory, i64 20)
-  call void @_exit(i32 2)
-  unreachable
-mapped:
-  %base = inttoptr i64 %address to ptr
-  %previous = load ptr, ptr @arena_block
-  %sizep = getelementptr %ArenaBlock, ptr %base, i32 0, i32 1
-  %usedp = getelementptr %ArenaBlock, ptr %base, i32 0, i32 2
-  %payload = getelementptr i8, ptr %base, i64 32
-  %usable = sub i64 %mapsize, 32
-  store ptr %previous, ptr %base
-  store i64 %mapsize, ptr %sizep
-  store ptr %payload, ptr %usedp
-  store ptr %base, ptr @arena_block
-  store ptr %payload, ptr @arena_cursor
-  store i64 %usable, ptr @arena_left
+  br i1 %enough, label %allocate, label %refill
+refill:
+  call void @arena_refill(i64 %size)
   br label %allocate
 allocate:
   %cursor = load ptr, ptr @arena_cursor
@@ -174,6 +150,87 @@ allocate:
   %lastused = getelementptr %ArenaBlock, ptr %block, i32 0, i32 2
   store ptr %next, ptr %lastused
   ret ptr %cursor
+failure:
+  %ignored = call i64 @write(i32 2, ptr @error_memory, i64 20)
+  call void @_exit(i32 2)
+  unreachable
+}
+
+; Released standard blocks are zeroed and kept for reuse, so steady-state
+; collection does not fault fresh pages in for every block it allocates.
+@arena_spare = internal global ptr null
+@arena_spare_count = internal global i64 0
+
+define internal i1 @arena_keep_spare(ptr %block, i64 %length) {
+entry:
+  %standard = icmp eq i64 %length, 16777216
+  %count = load i64, ptr @arena_spare_count
+  %room = icmp ult i64 %count, 4
+  %keep = and i1 %standard, %room
+  br i1 %keep, label %clear, label %no
+clear:
+  %usedp = getelementptr %ArenaBlock, ptr %block, i32 0, i32 2
+  %used = load ptr, ptr %usedp
+  %payload = getelementptr i8, ptr %block, i64 32
+  %usedaddress = ptrtoint ptr %used to i64
+  %payloadaddress = ptrtoint ptr %payload to i64
+  %dirty = sub i64 %usedaddress, %payloadaddress
+  %ignored = call ptr @memset(ptr %payload, i32 0, i64 %dirty)
+  %spare = load ptr, ptr @arena_spare
+  store ptr %spare, ptr %block
+  store ptr %block, ptr @arena_spare
+  %newcount = add i64 %count, 1
+  store i64 %newcount, ptr @arena_spare_count
+  ret i1 true
+no:
+  ret i1 false
+}
+
+define internal void @arena_refill(i64 %size) noinline {
+entry:
+  %fitsstandard = icmp ule i64 %size, 16777184
+  %spare = load ptr, ptr @arena_spare
+  %havespare = icmp ne ptr %spare, null
+  %reuse = and i1 %fitsstandard, %havespare
+  br i1 %reuse, label %fromspare, label %map
+fromspare:
+  %nextspare = load ptr, ptr %spare
+  store ptr %nextspare, ptr @arena_spare
+  %count = load i64, ptr @arena_spare_count
+  %newcount = sub i64 %count, 1
+  store i64 %newcount, ptr @arena_spare_count
+  br label %install
+map:
+  %needed = add i64 %size, 32
+  %large = icmp ugt i64 %needed, 16777216
+  %pageplus = add i64 %needed, 4095
+  %pages = and i64 %pageplus, -4096
+  %mapsize = select i1 %large, i64 %pages, i64 16777216
+  %address = call i64 @mmap(i64 0, i64 %mapsize, i32 3, i32 34, i32 -1, i64 0)
+  %bad = icmp slt i64 %address, 0
+  br i1 %bad, label %mapfailure, label %mapped
+mapfailure:
+  %mapignored = call i64 @write(i32 2, ptr @error_memory, i64 20)
+  call void @_exit(i32 2)
+  unreachable
+mapped:
+  %mappedbase = inttoptr i64 %address to ptr
+  br label %install
+install:
+  %base = phi ptr [ %mappedbase, %mapped ], [ %spare, %fromspare ]
+  %mapsize2 = phi i64 [ %mapsize, %mapped ], [ 16777216, %fromspare ]
+  %previous = load ptr, ptr @arena_block
+  %sizep = getelementptr %ArenaBlock, ptr %base, i32 0, i32 1
+  %usedp = getelementptr %ArenaBlock, ptr %base, i32 0, i32 2
+  %payload = getelementptr i8, ptr %base, i64 32
+  %usable = sub i64 %mapsize2, 32
+  store ptr %previous, ptr %base
+  store i64 %mapsize2, ptr %sizep
+  store ptr %payload, ptr %usedp
+  store ptr %base, ptr @arena_block
+  store ptr %payload, ptr @arena_cursor
+  store i64 %usable, ptr @arena_left
+  ret void
 }
 
 define ptr @j_alloc_permanent(i64 %bytes) {
@@ -269,6 +326,9 @@ unmap:
   %previous = load ptr, ptr %block
   %lengthp = getelementptr %ArenaBlock, ptr %block, i32 0, i32 1
   %length = load i64, ptr %lengthp
+  %kept = call i1 @arena_keep_spare(ptr %block, i64 %length)
+  br i1 %kept, label %unmapped, label %release_map
+release_map:
   %address = ptrtoint ptr %block to i64
   %result = call i32 @munmap(i64 %address, i64 %length)
   %failed = icmp slt i32 %result, 0
@@ -781,10 +841,25 @@ entry:
 ; work moves eight bytes per iteration and the tail is finished bytewise.
 define ptr @memcpy(ptr %dest, ptr %source, i64 %length) noinline #0 {
 entry:
+  %blocks = lshr i64 %length, 4
+  br label %vecloop
+vecloop:
+  %v = phi i64 [ 0, %entry ], [ %vnext, %vecbody ]
+  %vdone = icmp eq i64 %v, %blocks
+  br i1 %vdone, label %vectail, label %vecbody
+vecbody:
+  %vs = getelementptr <16 x i8>, ptr %source, i64 %v
+  %vd = getelementptr <16 x i8>, ptr %dest, i64 %v
+  %vv = load <16 x i8>, ptr %vs, align 1
+  store <16 x i8> %vv, ptr %vd, align 1
+  %vnext = add i64 %v, 1
+  br label %vecloop
+vectail:
   %words = lshr i64 %length, 3
+  %wstart = shl i64 %blocks, 1
   br label %wordloop
 wordloop:
-  %w = phi i64 [ 0, %entry ], [ %wnext, %wordbody ]
+  %w = phi i64 [ %wstart, %vectail ], [ %wnext, %wordbody ]
   %wdone = icmp eq i64 %w, %words
   br i1 %wdone, label %tailstart, label %wordbody
 wordbody:
@@ -817,10 +892,25 @@ entry:
   %byte = trunc i32 %value to i8
   %wide = zext i8 %byte to i64
   %pattern = mul i64 %wide, 72340172838076673
+  %vinsert = insertelement <16 x i8> poison, i8 %byte, i64 0
+  %vpattern = shufflevector <16 x i8> %vinsert, <16 x i8> poison, <16 x i32> zeroinitializer
+  %blocks = lshr i64 %length, 4
+  br label %vecloop
+vecloop:
+  %v = phi i64 [ 0, %entry ], [ %vnext, %vecbody ]
+  %vdone = icmp eq i64 %v, %blocks
+  br i1 %vdone, label %vectail, label %vecbody
+vecbody:
+  %vd = getelementptr <16 x i8>, ptr %dest, i64 %v
+  store <16 x i8> %vpattern, ptr %vd, align 1
+  %vnext = add i64 %v, 1
+  br label %vecloop
+vectail:
   %words = lshr i64 %length, 3
+  %wstart = shl i64 %blocks, 1
   br label %wordloop
 wordloop:
-  %w = phi i64 [ 0, %entry ], [ %wnext, %wordbody ]
+  %w = phi i64 [ %wstart, %vectail ], [ %wnext, %wordbody ]
   %wdone = icmp eq i64 %w, %words
   br i1 %wdone, label %tailstart, label %wordbody
 wordbody:
@@ -1003,11 +1093,19 @@ done:
 }
 
 define void @j_push(ptr %array, ptr %value) {
+entry:
   %lp = getelementptr %V, ptr %array, i32 0, i32 3
   %dp = getelementptr %V, ptr %array, i32 0, i32 5
   %len = load i64, ptr %lp
   %next = add i64 %len, 1
+  %cp = getelementptr %V, ptr %array, i32 0, i32 4
+  %cap = load i64, ptr %cp
+  %room = icmp ule i64 %next, %cap
+  br i1 %room, label %store, label %grow
+grow:
   call void @reserve(ptr %array, i64 %next, i64 8)
+  br label %store
+store:
   %data = load ptr, ptr %dp
   %slot = getelementptr ptr, ptr %data, i64 %len
   store ptr %value, ptr %slot
@@ -1627,9 +1725,47 @@ define internal ptr @json_string(ptr %data, i64 %length, ptr %offset) {
 entry:
   %begin = load i64, ptr %offset
   %first = add i64 %begin, 1
-  br label %fastloop
+  br label %vecloop
+; Sixteen bytes at a time: quote, backslash, controls and non-ASCII stop the scan.
+vecloop:
+  %vi = phi i64 [ %first, %entry ], [ %vinext, %vecnext ], [ %utfresume, %utfrun ]
+  %vlimit = add i64 %vi, 16
+  %vfits = icmp ule i64 %vlimit, %length
+  br i1 %vfits, label %vecbody, label %fastloop
+vecbody:
+  %vp = getelementptr i8, ptr %data, i64 %vi
+  %vbytes = load <16 x i8>, ptr %vp, align 1
+  %vquote = icmp eq <16 x i8> %vbytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %vslash = icmp eq <16 x i8> %vbytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %vlow = icmp slt <16 x i8> %vbytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %vqs = or <16 x i1> %vquote, %vslash
+  %vany = or <16 x i1> %vqs, %vlow
+  %vbits = bitcast <16 x i1> %vany to i16
+  %vnone = icmp eq i16 %vbits, 0
+  br i1 %vnone, label %vecnext, label %vechit
+vecnext:
+  %vinext = add i64 %vi, 16
+  br label %vecloop
+vechit:
+  %vidx16 = call i16 @llvm.cttz.i16(i16 %vbits, i1 true)
+  %vidx = zext i16 %vidx16 to i64
+  %vj = add i64 %vi, %vidx
+  %vjp = getelementptr i8, ptr %data, i64 %vj
+  %vc = load i8, ptr %vjp
+  %vcquote = icmp eq i8 %vc, 34
+  br i1 %vcquote, label %fastfinish, label %vecclass
+vecclass:
+  %vchigh = icmp slt i8 %vc, 0
+  br i1 %vchigh, label %utfrun, label %scanstart
+; A run of valid multi-byte sequences; invalid UTF-8 takes the decoding path.
+utfrun:
+  %ui = phi i64 [ %vj, %vecclass ], [ %fi, %fastutf ]
+  %ulen = call i64 @utf8_valid_run(ptr %data, i64 %length, i64 %ui)
+  %ubad = icmp eq i64 %ulen, 0
+  %utfresume = add i64 %ui, %ulen
+  br i1 %ubad, label %scanstart, label %vecloop
 fastloop:
-  %fi = phi i64 [ %first, %entry ], [ %finext, %fastnext ]
+  %fi = phi i64 [ %vi, %vecloop ], [ %finext, %fastnext ]
   %fend = icmp uge i64 %fi, %length
   br i1 %fend, label %unfinished, label %fastbody
 fastbody:
@@ -1641,50 +1777,124 @@ fastcheck:
   %fslash = icmp eq i8 %fc, 92
   %fspecial = icmp slt i8 %fc, 32
   %fslow = or i1 %fslash, %fspecial
-  br i1 %fslow, label %scanstart, label %fastnext
+  br i1 %fslow, label %fastspecial, label %fastnext
+fastspecial:
+  %fhigh = icmp slt i8 %fc, 0
+  br i1 %fhigh, label %fastutf, label %scanstart
+fastutf:
+  br label %utfrun
 fastnext:
   %finext = add i64 %fi, 1
   br label %fastloop
 fastfinish:
-  %fafter = add i64 %fi, 1
+  %fq = phi i64 [ %vj, %vechit ], [ %fi, %fastbody ]
+  %fafter = add i64 %fq, 1
   store i64 %fafter, ptr %offset
   %fstartp = getelementptr i8, ptr %data, i64 %first
-  %flen = sub i64 %fi, %first
-  %fv = call ptr @j_str(ptr %fstartp, i64 %flen)
+  %flen = sub i64 %fq, %first
+  %favail = sub i64 %length, %first
+  %fv = call ptr @json_str_copy(ptr %fstartp, i64 %flen, i64 %favail)
   ret ptr %fv
 scanstart:
+  %ss = phi i64 [ %vj, %vecclass ], [ %ui, %utfrun ], [ %fi, %fastspecial ]
   br label %scanloop
+; Find the closing quote: sixteen bytes at a time for quotes and backslashes;
+; a backslash skips the byte it escapes.
 scanloop:
-  %si = phi i64 [ %fi, %scanstart ], [ %sinext, %scannext ]
-  %sesc = phi i1 [ false, %scanstart ], [ %snextesc, %scannext ]
-  %send = icmp uge i64 %si, %length
-  br i1 %send, label %slowalloc, label %scanbody
-scanbody:
-  %sp = getelementptr i8, ptr %data, i64 %si
-  %sc = load i8, ptr %sp
-  %sunesc = xor i1 %sesc, true
-  %squote = icmp eq i8 %sc, 34
-  %sdone = and i1 %squote, %sunesc
-  br i1 %sdone, label %slowalloc, label %scannext
-scannext:
-  %sslash = icmp eq i8 %sc, 92
-  %snextesc = and i1 %sslash, %sunesc
-  %sinext = add i64 %si, 1
+  %si = phi i64 [ %ss, %scanstart ], [ %sinext16, %scanskip ], [ %siesc, %scanescape ]
+  %slimit = add i64 %si, 16
+  %sfits = icmp ule i64 %slimit, %length
+  br i1 %sfits, label %scanvec, label %scantail
+scanvec:
+  %svecp = getelementptr i8, ptr %data, i64 %si
+  %svec = load <16 x i8>, ptr %svecp, align 1
+  %svecq = icmp eq <16 x i8> %svec, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %svecs = icmp eq <16 x i8> %svec, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %svecqs = or <16 x i1> %svecq, %svecs
+  %svecbits = bitcast <16 x i1> %svecqs to i16
+  %svecnone = icmp eq i16 %svecbits, 0
+  br i1 %svecnone, label %scanskip, label %scanhit
+scanskip:
+  %sinext16 = add i64 %si, 16
   br label %scanloop
+scanhit:
+  %shidx16 = call i16 @llvm.cttz.i16(i16 %svecbits, i1 true)
+  %shidx = zext i16 %shidx16 to i64
+  %shpos = add i64 %si, %shidx
+  %shp = getelementptr i8, ptr %data, i64 %shpos
+  %shc = load i8, ptr %shp
+  %shquote = icmp eq i8 %shc, 34
+  br i1 %shquote, label %slowalloc, label %scanescape
+scanescape:
+  %siesc = add i64 %shpos, 2
+  br label %scanloop
+scantail:
+  %ti = phi i64 [ %si, %scanloop ], [ %tinext, %scantailnext ]
+  %tesc = phi i1 [ false, %scanloop ], [ %tnextesc, %scantailnext ]
+  %tend = icmp uge i64 %ti, %length
+  br i1 %tend, label %slowalloc, label %scantailbody
+scantailbody:
+  %tp = getelementptr i8, ptr %data, i64 %ti
+  %tc = load i8, ptr %tp
+  %tunesc = xor i1 %tesc, true
+  %tquote = icmp eq i8 %tc, 34
+  %tdone = and i1 %tquote, %tunesc
+  br i1 %tdone, label %slowalloc, label %scantailnext
+scantailnext:
+  %tslash = icmp eq i8 %tc, 92
+  %tnextesc = and i1 %tslash, %tunesc
+  %tinext = add i64 %ti, 1
+  br label %scantail
 slowalloc:
-  %rawspan = sub i64 %si, %first
+  %sq = phi i64 [ %shpos, %scanhit ], [ %ti, %scantail ], [ %ti, %scantailbody ]
+  %rawspan = sub i64 %sq, %first
   %span3 = mul i64 %rawspan, 3
   %allocsize = add i64 %span3, 4
   %out = call ptr @j_alloc(i64 %allocsize)
-  %prefixlen = sub i64 %fi, %first
+  %prefixlen = sub i64 %ss, %first
   %prefixsrc = getelementptr i8, ptr %data, i64 %first
   call void @j_copy(ptr %out, ptr %prefixsrc, i64 %prefixlen)
   br label %loop
 loop:
-  %i = phi i64 [ %fi, %slowalloc ], [ %inext, %copy ], [ %escnext, %simple ], [ %unext, %unicodeout ], [ %utfnext, %utfout ]
-  %o = phi i64 [ %prefixlen, %slowalloc ], [ %onext, %copy ], [ %simpleonext, %simple ], [ %unicodeonext, %unicodeout ], [ %utfoutnext, %utfout ]
+  %i = phi i64 [ %ss, %slowalloc ], [ %inext, %copy ], [ %escnext, %simple ], [ %unext, %unicodeout ], [ %utfnext, %utfout ], [ %svi16, %slowskip ], [ %svik, %slowpart ], [ %runi, %runcopy ]
+  %o = phi i64 [ %prefixlen, %slowalloc ], [ %onext, %copy ], [ %simpleonext, %simple ], [ %unicodeonext, %unicodeout ], [ %utfoutnext, %utfout ], [ %svo16, %slowskip ], [ %svok, %slowpart ], [ %runo, %runcopy ]
   %end = icmp uge i64 %i, %length
-  br i1 %end, label %unfinished, label %body
+  br i1 %end, label %unfinished, label %slowvec
+; Copy sixteen plain bytes at a time between escapes; the store stays inside
+; the output allocation, and later writes overwrite any bytes past the stop.
+slowvec:
+  %svin = add i64 %i, 16
+  %svon = add i64 %o, 16
+  %svinfits = icmp ule i64 %svin, %length
+  %svoutfits = icmp ule i64 %svon, %allocsize
+  %svfits = and i1 %svinfits, %svoutfits
+  br i1 %svfits, label %slowvecbody, label %body
+slowvecbody:
+  %svp = getelementptr i8, ptr %data, i64 %i
+  %svbytes = load <16 x i8>, ptr %svp, align 1
+  %svdst = getelementptr i8, ptr %out, i64 %o
+  store <16 x i8> %svbytes, ptr %svdst, align 1
+  %svq = icmp eq <16 x i8> %svbytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %svs = icmp eq <16 x i8> %svbytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+  %svl = icmp slt <16 x i8> %svbytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+  %svqs = or <16 x i1> %svq, %svs
+  %svany = or <16 x i1> %svqs, %svl
+  %svbits = bitcast <16 x i1> %svany to i16
+  %svnone = icmp eq i16 %svbits, 0
+  br i1 %svnone, label %slowskip, label %slowhit
+slowskip:
+  %svi16 = add i64 %i, 16
+  %svo16 = add i64 %o, 16
+  br label %loop
+slowhit:
+  %svk16 = call i16 @llvm.cttz.i16(i16 %svbits, i1 true)
+  %svk = zext i16 %svk16 to i64
+  %svkzero = icmp eq i64 %svk, 0
+  br i1 %svkzero, label %body, label %slowpart
+slowpart:
+  %svik = add i64 %i, %svk
+  %svok = add i64 %o, %svk
+  br label %loop
 body:
   %p = getelementptr i8, ptr %data, i64 %i
   %c = load i8, ptr %p
@@ -1699,7 +1909,17 @@ plain:
   br i1 %control, label %controlerror, label %notcontrol
 notcontrol:
   %utf = icmp uge i8 %c, -128
-  br i1 %utf, label %utfout, label %copy
+  br i1 %utf, label %utfrunstart, label %copy
+utfrunstart:
+  %runlen = call i64 @utf8_valid_run(ptr %data, i64 %length, i64 %i)
+  %runnone = icmp eq i64 %runlen, 0
+  br i1 %runnone, label %utfout, label %runcopy
+runcopy:
+  %runsrc = getelementptr i8, ptr %data, i64 %i
+  call void @j_copy(ptr %dst, ptr %runsrc, i64 %runlen)
+  %runi = add i64 %i, %runlen
+  %runo = add i64 %o, %runlen
+  br label %loop
 copy:
   store i8 %c, ptr %dst
   %inext = add i64 %i, 1
@@ -1818,6 +2038,286 @@ error:
   store i64 %errorpos, ptr %offset
   ret ptr null
 }
+
+
+; Length of the run of valid multi-byte UTF-8 sequences at %start. Zero when
+; the first sequence is invalid; the run stops before ASCII or an invalid one.
+; j_str for parser input: whole sixteen-byte blocks are copied when the source
+; has that many readable bytes. The allocation is 48 + length + 1 bytes rounded
+; up to sixteen, which always covers the blocks written after the header.
+define internal ptr @json_str_copy(ptr %src, i64 %length, i64 %avail) alwaysinline {
+entry:
+  %blocks = lshr i64 %length, 4
+  %wholebytes = shl i64 %blocks, 4
+  %span = add i64 %wholebytes, 16
+  %readable = icmp ule i64 %span, %avail
+  br i1 %readable, label %fast, label %slow
+slow:
+  %sv = call ptr @j_str(ptr %src, i64 %length)
+  ret ptr %sv
+fast:
+  %total = add i64 %length, 49
+  %v = call ptr @j_alloc(i64 %total)
+  store i32 4, ptr %v
+  %data = getelementptr i8, ptr %v, i64 48
+  br label %copy
+copy:
+  %i = phi i64 [ 0, %fast ], [ %next, %copy ]
+  %sp = getelementptr i8, ptr %src, i64 %i
+  %dp = getelementptr i8, ptr %data, i64 %i
+  %chunk = load <16 x i8>, ptr %sp, align 1
+  store <16 x i8> %chunk, ptr %dp, align 1
+  %next = add i64 %i, 16
+  %more = icmp ult i64 %next, %span
+  br i1 %more, label %copy, label %finish
+finish:
+  %end = getelementptr i8, ptr %data, i64 %length
+  store i8 0, ptr %end
+  %lp = getelementptr %V, ptr %v, i32 0, i32 3
+  %dpp = getelementptr %V, ptr %v, i32 0, i32 5
+  store i64 %length, ptr %lp
+  store ptr %data, ptr %dpp
+  ret ptr %v
+}
+
+; Appends a parsed key unless a 256-bit filter of earlier key hashes says it
+; may already be present; then j_put resolves duplicates exactly.
+define internal void @json_object_add(ptr %object, ptr %key, ptr %value, ptr %filter) alwaysinline {
+entry:
+  %klp = getelementptr %V, ptr %key, i32 0, i32 3
+  %kdp = getelementptr %V, ptr %key, i32 0, i32 5
+  %klen = load i64, ptr %klp
+  %kdata = load ptr, ptr %kdp
+  %word = load i64, ptr %kdata, align 1
+  %short = icmp ult i64 %klen, 8
+  %bits = shl i64 %klen, 3
+  %partial = shl i64 1, %bits
+  %partialmask = sub i64 %partial, 1
+  %mask = select i1 %short, i64 %partialmask, i64 -1
+  %masked = and i64 %word, %mask
+  %tailstart = sub i64 %klen, 8
+  %tailoffset = select i1 %short, i64 0, i64 %tailstart
+  %tailp = getelementptr i8, ptr %kdata, i64 %tailoffset
+  %tailword = load i64, ptr %tailp, align 1
+  %tailmasked = and i64 %tailword, %mask
+  %tailrot = call i64 @llvm.fshl.i64(i64 %tailmasked, i64 %tailmasked, i64 29)
+  %lenmix = mul i64 %klen, 2654435761
+  %mixed0 = xor i64 %masked, %lenmix
+  %mixed = add i64 %mixed0, %tailrot
+  %hash = mul i64 %mixed, -7046029254386353131
+  %slot = lshr i64 %hash, 56
+  %wordindex = lshr i64 %slot, 6
+  %bitindex = and i64 %slot, 63
+  %fp = getelementptr i64, ptr %filter, i64 %wordindex
+  %fw = load i64, ptr %fp
+  %bit = shl i64 1, %bitindex
+  %seenbits = and i64 %fw, %bit
+  %seen = icmp ne i64 %seenbits, 0
+  br i1 %seen, label %exact, label %append
+exact:
+  call void @j_put(ptr %object, ptr %key, ptr %value)
+  ret void
+append:
+  %fwnew = or i64 %fw, %bit
+  store i64 %fwnew, ptr %fp
+  %lp = getelementptr %V, ptr %object, i32 0, i32 3
+  %dp = getelementptr %V, ptr %object, i32 0, i32 5
+  %len = load i64, ptr %lp
+  %newlen = add i64 %len, 1
+  %cp = getelementptr %V, ptr %object, i32 0, i32 4
+  %cap = load i64, ptr %cp
+  %room = icmp ule i64 %newlen, %cap
+  br i1 %room, label %store, label %grow
+grow:
+  call void @reserve(ptr %object, i64 %newlen, i64 16)
+  br label %store
+store:
+  %data = load ptr, ptr %dp
+  %index = mul i64 %len, 2
+  %kp = getelementptr ptr, ptr %data, i64 %index
+  %vp = getelementptr ptr, ptr %kp, i64 1
+  store ptr %key, ptr %kp
+  store ptr %value, ptr %vp
+  store i64 %newlen, ptr %lp
+  ret void
+}
+
+; A container element or member value. Strings, numbers and the three JSON
+; literals are parsed in place; anything else, and every error, goes through
+; j_parse so diagnostics and depth limits are unchanged.
+define internal ptr @json_child(ptr %data, i64 %length, ptr %offset) alwaysinline {
+entry:
+  %old = load i64, ptr %offset
+  %pos = call i64 @json_space(ptr %data, i64 %length, i64 %old)
+  %inside = icmp ult i64 %pos, %length
+  %depth = load i32, ptr @parse_depth
+  %shallow = icmp ult i32 %depth, 9990
+  %try = and i1 %inside, %shallow
+  br i1 %try, label %dispatch, label %general
+dispatch:
+  %p = getelementptr i8, ptr %data, i64 %pos
+  %c = load i8, ptr %p
+  store i64 %pos, ptr %offset
+  switch i8 %c, label %numbercheck [ i8 34, label %string i8 116, label %true i8 102, label %false i8 110, label %null ]
+string:
+  %sv = call ptr @json_string(ptr %data, i64 %length, ptr %offset)
+  ret ptr %sv
+numbercheck:
+  %digit = sub i8 %c, 48
+  %isdigit = icmp ult i8 %digit, 10
+  %minus = icmp eq i8 %c, 45
+  %numeric = or i1 %isdigit, %minus
+  br i1 %numeric, label %number, label %general
+number:
+  %nv = call ptr @json_number(ptr %data, i64 %length, ptr %offset)
+  %nfailed = icmp eq ptr %nv, null
+  br i1 %nfailed, label %failed, label %numberend
+numberend:
+  %nstop = load i64, ptr %offset
+  br label %boundary
+true:
+  %t4 = add i64 %pos, 4
+  %tfits = icmp ule i64 %t4, %length
+  br i1 %tfits, label %trueword, label %general
+trueword:
+  %tw = load i32, ptr %p, align 1
+  %tok = icmp eq i32 %tw, 1702195828
+  br i1 %tok, label %boundary, label %general
+null:
+  %n4 = add i64 %pos, 4
+  %nfits = icmp ule i64 %n4, %length
+  br i1 %nfits, label %nullword, label %general
+nullword:
+  %nw = load i32, ptr %p, align 1
+  %nok = icmp eq i32 %nw, 1819047278
+  br i1 %nok, label %boundary, label %general
+false:
+  %f5 = add i64 %pos, 5
+  %ffits = icmp ule i64 %f5, %length
+  br i1 %ffits, label %falseword, label %general
+falseword:
+  %fw = load i32, ptr %p, align 1
+  %f4p = getelementptr i8, ptr %p, i64 4
+  %f4 = load i8, ptr %f4p
+  %fwok = icmp eq i32 %fw, 1936482662
+  %f4ok = icmp eq i8 %f4, 101
+  %fok = and i1 %fwok, %f4ok
+  br i1 %fok, label %boundary, label %general
+boundary:
+  %value = phi ptr [ %nv, %numberend ], [ @value_true, %trueword ], [ @value_null, %nullword ], [ @value_false, %falseword ]
+  %stop = phi i64 [ %nstop, %numberend ], [ %t4, %trueword ], [ %n4, %nullword ], [ %f5, %falseword ]
+  %more = icmp ult i64 %stop, %length
+  br i1 %more, label %boundarybyte, label %accept
+boundarybyte:
+  %bp = getelementptr i8, ptr %data, i64 %stop
+  %bc = load i8, ptr %bp
+  %valid = call i1 @json_boundary(i8 %bc)
+  br i1 %valid, label %accept, label %general
+accept:
+  store i64 %stop, ptr %offset
+  ret ptr %value
+general:
+  store i64 %old, ptr %offset
+  %gv = call ptr @j_parse(ptr %data, i64 %length, ptr %offset)
+  ret ptr %gv
+failed:
+  ret ptr null
+}
+
+define internal i64 @utf8_valid_run(ptr %data, i64 %length, i64 %start) {
+entry:
+  br label %seq
+seq:
+  %i = phi i64 [ %start, %entry ], [ %after, %ok ], [ %after3, %quick3 ], [ %after2, %quick2 ]
+  %more = icmp ult i64 %i, %length
+  br i1 %more, label %lead, label %stop
+lead:
+  %p = getelementptr i8, ptr %data, i64 %i
+  %b0 = load i8, ptr %p
+  %c0 = zext i8 %b0 to i32
+  %ascii = icmp ult i32 %c0, 128
+  br i1 %ascii, label %stop, label %quick
+; Common two- and three-byte forms checked with one word load when four bytes
+; are available: lead C2..DF, or E1..EC and EE..EF, which need no range limits.
+quick:
+  %q4 = add i64 %i, 4
+  %qfits = icmp ule i64 %q4, %length
+  br i1 %qfits, label %quickword, label %width
+quickword:
+  %w = load i32, ptr %p, align 1
+  %w3 = and i32 %w, 12632304
+  %is3 = icmp eq i32 %w3, 8421600
+  %l3 = sub i32 %c0, 225
+  %l3ok = icmp ult i32 %l3, 15
+  %notED = icmp ne i32 %c0, 237
+  %three3 = and i1 %is3, %l3ok
+  %ok3 = and i1 %three3, %notED
+  br i1 %ok3, label %quick3, label %quick2check
+quick3:
+  %after3 = add i64 %i, 3
+  br label %seq
+quick2check:
+  %w2 = and i32 %w, 49376
+  %is2 = icmp eq i32 %w2, 32960
+  %l2ok = icmp uge i32 %c0, 194
+  %ok2 = and i1 %is2, %l2ok
+  br i1 %ok2, label %quick2, label %width
+quick2:
+  %after2 = add i64 %i, 2
+  br label %seq
+width:
+  %d0 = sub i32 %c0, 194
+  %leadok = icmp ult i32 %d0, 51
+  %two = icmp ult i32 %c0, 224
+  %three = icmp ult i32 %c0, 240
+  %w34 = select i1 %three, i64 3, i64 4
+  %n = select i1 %two, i64 2, i64 %w34
+  %after = add i64 %i, %n
+  %fits = icmp ule i64 %after, %length
+  %go = and i1 %leadok, %fits
+  br i1 %go, label %second, label %stop
+second:
+  %p1 = getelementptr i8, ptr %p, i64 1
+  %b1 = load i8, ptr %p1
+  %c1 = zext i8 %b1 to i32
+  %e0 = icmp eq i32 %c0, 224
+  %ed = icmp eq i32 %c0, 237
+  %f0 = icmp eq i32 %c0, 240
+  %f4 = icmp eq i32 %c0, 244
+  %lo1 = select i1 %e0, i32 160, i32 128
+  %lo = select i1 %f0, i32 144, i32 %lo1
+  %hi1 = select i1 %ed, i32 159, i32 191
+  %hi = select i1 %f4, i32 143, i32 %hi1
+  %gelo = icmp uge i32 %c1, %lo
+  %lehi = icmp ule i32 %c1, %hi
+  %c1ok = and i1 %gelo, %lehi
+  br i1 %c1ok, label %rest, label %stop
+rest:
+  br i1 %two, label %ok, label %third
+third:
+  %p2 = getelementptr i8, ptr %p, i64 2
+  %b2 = load i8, ptr %p2
+  %t2 = and i8 %b2, -64
+  %c2ok = icmp eq i8 %t2, -128
+  br i1 %c2ok, label %fourth, label %stop
+fourth:
+  br i1 %three, label %ok, label %fourthbyte
+fourthbyte:
+  %p3 = getelementptr i8, ptr %p, i64 3
+  %b3 = load i8, ptr %p3
+  %t3 = and i8 %b3, -64
+  %c3ok = icmp eq i8 %t3, -128
+  br i1 %c3ok, label %ok, label %stop
+ok:
+  br label %seq
+stop:
+  %run = sub i64 %i, %start
+  ret i64 %run
+}
+
+declare i16 @llvm.cttz.i16(i16, i1)
+declare i64 @llvm.fshl.i64(i64, i64, i64)
+declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)
 
 define internal void @json_string_error(ptr %data, i64 %length, i64 %begin, ptr %message) {
 entry:
@@ -2140,6 +2640,7 @@ entry:
 
 define internal ptr @parse_inner(ptr %data, i64 %length, ptr %offset) {
 entry:
+  %keyfilter = alloca [4 x i64], align 8
   %streammode = load i1, ptr @parse_stream_mode
   %old = load i64, ptr %offset
   %start = call i64 @json_space(ptr %data, i64 %length, i64 %old)
@@ -2250,7 +2751,7 @@ arrayelementerror:
   call void @j_json_error(ptr %data, i64 %length, i64 %afteritem, ptr @error_array_element, i1 false)
   ret ptr null
 arrayitem:
-  %item = call ptr @j_parse(ptr %data, i64 %length, ptr %offset)
+  %item = call ptr @json_child(ptr %data, i64 %length, ptr %offset)
   %afailed = icmp eq ptr %item, null
   br i1 %afailed, label %childfailure, label %arrayappend
 arrayappend:
@@ -2274,6 +2775,7 @@ arraydone:
   ret ptr %a
 object:
   %obj = call ptr @j_object()
+  call void @llvm.memset.p0.i64(ptr %keyfilter, i8 0, i64 32, i1 false)
   call void @json_path_begin(i1 true)
   %ofirst = add i64 %start, 1
   %ospace = call i64 @json_space(ptr %data, i64 %length, i64 %ofirst)
@@ -2361,11 +2863,11 @@ objectvalue:
   call void @json_path_set(ptr %key)
   %valuestart = add i64 %colonpos, 1
   store i64 %valuestart, ptr %offset
-  %value = call ptr @j_parse(ptr %data, i64 %length, ptr %offset)
+  %value = call ptr @json_child(ptr %data, i64 %length, ptr %offset)
   %vfailed = icmp eq ptr %value, null
   br i1 %vfailed, label %childfailure, label %objectput
 objectput:
-  call void @j_put(ptr %obj, ptr %key, ptr %value)
+  call void @json_object_add(ptr %obj, ptr %key, ptr %value, ptr %keyfilter)
   %vpos = load i64, ptr %offset
   %onext = call i64 @json_space(ptr %data, i64 %length, i64 %vpos)
   store i64 %onext, ptr %offset
