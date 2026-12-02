@@ -4124,6 +4124,13 @@ calculate:
   call void @j_copy(ptr %literal, ptr %sp, i64 %literal_length)
   %lit_end = getelementptr i8, ptr %literal, i64 %literal_length
   store i8 0, ptr %lit_end
+  %intcheck = call { double, i1 } @decimal_integer(ptr %data, i64 %start, i64 %stop)
+  %intok = extractvalue { double, i1 } %intcheck, 1
+  br i1 %intok, label %intdone, label %fastparse
+intdone:
+  %intdouble = extractvalue { double, i1 } %intcheck, 0
+  br label %havedouble
+fastparse:
   %fastraw = call { i64, i1 } @decimal_fast(ptr %data, i64 %start, i64 %stop)
   %fastbits = extractvalue { i64, i1 } %fastraw, 0
   %fastok = extractvalue { i64, i1 } %fastraw, 1
@@ -4135,7 +4142,7 @@ slowparse:
   %slowdouble = call double @j_decimal_to_double(ptr %literal)
   br label %havedouble
 havedouble:
-  %signednumber = phi double [ %fastdouble, %fastdone ], [ %slowdouble, %slowparse ]
+  %signednumber = phi double [ %intdouble, %intdone ], [ %fastdouble, %fastdone ], [ %slowdouble, %slowparse ]
   %v = call ptr @j_num(double %signednumber)
   %lp = getelementptr %V, ptr %v, i32 0, i32 6
   store ptr %literal, ptr %lp
@@ -4146,6 +4153,80 @@ error:
   %errmessage = select i1 %quote, ptr @error_string_literal, ptr @error_number
   call void @json_token_error(ptr %data, i64 %length, i64 %start, ptr %errmessage)
   ret ptr null
+}
+
+; A literal [begin, end) that is an optional '-' and 1 to 19 digits: its
+; value, exact in a u64 and so correctly rounded by the conversion to double.
+; Eight digits at a time are combined with multiplies.
+define internal { double, i1 } @decimal_integer(ptr %bytes, i64 %begin, i64 %end) alwaysinline {
+entry:
+  %headp = getelementptr i8, ptr %bytes, i64 %begin
+  %head = load i8, ptr %headp
+  %minus = icmp eq i8 %head, 45
+  %skip = zext i1 %minus to i64
+  %dstart = add i64 %begin, %skip
+  %count = sub i64 %end, %dstart
+  %some = icmp ugt i64 %count, 0
+  %few = icmp ule i64 %count, 19
+  %sized = and i1 %some, %few
+  br i1 %sized, label %chunks, label %no
+chunks:
+  %ci = phi i64 [ %dstart, %entry ], [ %cnext, %chunk ]
+  %acc = phi i64 [ 0, %entry ], [ %accnext, %chunk ]
+  %cleft = sub i64 %end, %ci
+  %cfull = icmp uge i64 %cleft, 8
+  br i1 %cfull, label %chunk, label %tail
+chunk:
+  %cp = getelementptr i8, ptr %bytes, i64 %ci
+  %w = load i64, ptr %cp, align 1
+  %digits = sub i64 %w, 3472328296227680304
+  %hi = add i64 %w, 5063812098665367110
+  %bad1 = or i64 %digits, %hi
+  %bad = and i64 %bad1, -9187201950435737472
+  %valid = icmp eq i64 %bad, 0
+  br i1 %valid, label %combine, label %no
+combine:
+  %m1 = and i64 %digits, 1085102592571150095
+  %s1 = mul i64 %m1, 2561
+  %r1 = lshr i64 %s1, 8
+  %m2 = and i64 %r1, 71777214294589695
+  %s2 = mul i64 %m2, 6553601
+  %r2 = lshr i64 %s2, 16
+  %m3 = and i64 %r2, 281470681808895
+  %s3 = mul i64 %m3, 42949672960001
+  %eight = lshr i64 %s3, 32
+  %scaled = mul i64 %acc, 100000000
+  %accnext = add i64 %scaled, %eight
+  %cnext = add i64 %ci, 8
+  br label %chunks
+tail:
+  br label %tloop
+tloop:
+  %ti = phi i64 [ %ci, %tail ], [ %tnext, %tdigit ]
+  %tacc = phi i64 [ %acc, %tail ], [ %taccnext, %tdigit ]
+  %tdone = icmp eq i64 %ti, %end
+  br i1 %tdone, label %convert, label %tbody
+tbody:
+  %tp = getelementptr i8, ptr %bytes, i64 %ti
+  %tc = load i8, ptr %tp
+  %td = sub i8 %tc, 48
+  %tisdigit = icmp ult i8 %td, 10
+  br i1 %tisdigit, label %tdigit, label %no
+tdigit:
+  %td64 = zext i8 %td to i64
+  %tacc10 = mul i64 %tacc, 10
+  %taccnext = add i64 %tacc10, %td64
+  %tnext = add i64 %ti, 1
+  br label %tloop
+convert:
+  %magnitude = uitofp i64 %tacc to double
+  %negated = fneg double %magnitude
+  %value = select i1 %minus, double %negated, double %magnitude
+  %r0 = insertvalue { double, i1 } undef, double %value, 0
+  %r = insertvalue { double, i1 } %r0, i1 true, 1
+  ret { double, i1 } %r
+no:
+  ret { double, i1 } { double 0.0, i1 false }
 }
 
 define internal double @decimal_binary64(ptr %data, i64 %begin, i64 %end, i32 %exponent) {
