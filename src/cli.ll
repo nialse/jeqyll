@@ -173,7 +173,7 @@ declare ptr @j_bind(ptr, ptr, ptr)
 declare ptr @ev_lookup(ptr, ptr, i32, i64)
 declare ptr @j_binary(i32, ptr, ptr)
 declare i32 @b_find(ptr, ptr)
-declare void @_exit(i32) noreturn
+declare void @j_exit(i32) noreturn
 declare i64 @read(i32, ptr, i64)
 declare i64 @write(i32, ptr, i64)
 declare i32 @open(ptr, i32, i32)
@@ -1417,18 +1417,18 @@ nextarg:
 help:
   call void @cli_text(i32 1, ptr @c_help)
   call void @cli_flush()
-  call void @_exit(i32 0)
+  call void @j_exit(i32 0)
   unreachable
 version:
   call void @cli_text(i32 1, ptr @c_version)
   call void @cli_flush()
-  call void @_exit(i32 0)
+  call void @j_exit(i32 0)
   unreachable
 buildconfiguration:
   call void @cli_text(i32 1, ptr @c_build_info)
   call void @cli_text(i32 1, ptr @c_nl)
   call void @cli_flush()
-  call void @_exit(i32 0)
+  call void @j_exit(i32 0)
   unreachable
 unknownoption:
   call void @j_fail(ptr @c_option_error)
@@ -1439,7 +1439,7 @@ missingarg:
 argerror:
   call void @cli_error(i32 2, ptr @c_jq_error)
   call void @cli_flush()
-  call void @_exit(i32 2)
+  call void @j_exit(i32 2)
   unreachable
 argsdone:
   %buildkey = call ptr @j_cstr(ptr @c_build_key)
@@ -1510,7 +1510,7 @@ programnulerror:
   call void @j_fail(ptr @c_program_nul)
   call void @cli_error(i32 2, ptr @c_compile_prefix)
   call void @cli_flush()
-  call void @_exit(i32 2)
+  call void @j_exit(i32 2)
   unreachable
 compile:
   %text = phi ptr [ %identity, %defaultprogram ], [ %prog, %hasprogram ], [ %progtext, %programbytes ]
@@ -1541,7 +1541,7 @@ debugprogram:
 compileerror:
   call void @cli_compile_errors(ptr %source, i64 %sourcelen, ptr %compileerr)
   call void @cli_flush()
-  call void @_exit(i32 3)
+  call void @j_exit(i32 3)
   unreachable
 readinputs:
   %flags = load i32, ptr @cli_flags
@@ -1660,6 +1660,6 @@ exitstatus:
   %finalrc = select i1 %haderror, i32 %rc, i32 %normalrc
   %final = select i1 %halt, i32 %hc, i32 %finalrc
   call void @cli_flush()
-  call void @_exit(i32 %final)
+  call void @j_exit(i32 %final)
   unreachable
 }
