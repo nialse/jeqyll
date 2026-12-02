@@ -186,10 +186,22 @@ inspect:
   %nonempty = icmp sgt i64 %size, 0
   %candidate = and i1 %regular, %nonempty
   br i1 %candidate, label %map, label %done
+; The file is mapped over a zeroed reservation one page longer, so at least
+; a page of zero bytes follows the data and parsers may read past the end.
 map:
-  %address = call i64 @mmap(i64 0, i64 %size, i32 1, i32 2, i32 %fd, i64 0)
-  %failed = icmp slt i64 %address, 0
-  br i1 %failed, label %done, label %install
+  %pageplus = add i64 %size, 4095
+  %pages = and i64 %pageplus, -4096
+  %reserve = add i64 %pages, 4096
+  %area = call i64 @mmap(i64 0, i64 %reserve, i32 1, i32 34, i32 -1, i64 0)
+  %areafailed = icmp slt i64 %area, 0
+  br i1 %areafailed, label %done, label %overlay
+overlay:
+  %address = call i64 @mmap(i64 %area, i64 %size, i32 1, i32 18, i32 %fd, i64 0)
+  %failed = icmp ne i64 %address, %area
+  br i1 %failed, label %release, label %install
+release:
+  %released = call i32 @munmap(i64 %area, i64 %reserve)
+  br label %done
 install:
   %ignored = call i32 @madvise(i64 %address, i64 %size, i32 2)
   %bufferp = getelementptr %Input, ptr %reader, i32 0, i32 5
@@ -199,7 +211,7 @@ install:
   store ptr %buffer, ptr %savedp
   %base = inttoptr i64 %address to ptr
   store ptr %base, ptr %bufferp
-  store i64 %size, ptr %mappedp
+  store i64 %reserve, ptr %mappedp
   %posp = getelementptr %Input, ptr %reader, i32 0, i32 6
   store i64 0, ptr %posp
   %endp = getelementptr %Input, ptr %reader, i32 0, i32 7
