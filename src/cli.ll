@@ -1590,11 +1590,11 @@ runnext:
   %before_pressure = load i64, ptr @j_gc_pressure
   %in = call ptr @cli_take_next(i1 false)
   %after_pressure = load i64, ptr @j_gc_pressure
-  %fresh_arena = icmp ult i64 %before_pressure, 4194304
+  %fresh_arena = icmp ult i64 %before_pressure, 1048576
   %triple_after = mul i64 %after_pressure, 3
-  %large_input = icmp ugt i64 %triple_after, 4194304
+  %large_input = icmp ugt i64 %triple_after, 1048576
   %bump_thresh = and i1 %fresh_arena, %large_input
-  %new_thresh = select i1 %bump_thresh, i64 %triple_after, i64 4194304
+  %new_thresh = select i1 %bump_thresh, i64 %triple_after, i64 1048576
   store i64 %new_thresh, ptr @j_gc_threshold
   %eof = icmp eq ptr %in, null
   br i1 %eof, label %inputend, label %evaluate
