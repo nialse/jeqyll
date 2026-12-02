@@ -2708,11 +2708,10 @@ vecloop:
 vecbody:
   %vp = getelementptr i8, ptr %data, i64 %vi
   %v = load <16 x i8>, ptr %vp, align 1
-  %vq = icmp eq <16 x i8> %v, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %vx = xor <16 x i8> %v, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>
+  %vqc = icmp ule <16 x i8> %vx, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
   %vs = icmp eq <16 x i8> %v, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
-  %vc = icmp ult <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
-  %vqs = or <16 x i1> %vq, %vs
-  %vany = or <16 x i1> %vqs, %vc
+  %vany = or <16 x i1> %vqc, %vs
   %bits = bitcast <16 x i1> %vany to i16
   %none = icmp eq i16 %bits, 0
   br i1 %none, label %vecnext, label %vechit
@@ -2747,11 +2746,10 @@ vecloop:
 vecbody:
   %vp = getelementptr i8, ptr %data, i64 %i
   %v = load <16 x i8>, ptr %vp, align 1
-  %vq = icmp eq <16 x i8> %v, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %vx = xor <16 x i8> %v, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>
+  %vqc = icmp ule <16 x i8> %vx, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
   %vs = icmp eq <16 x i8> %v, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
-  %vc = icmp ult <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
-  %vqs = or <16 x i1> %vq, %vs
-  %vany = or <16 x i1> %vqs, %vc
+  %vany = or <16 x i1> %vqc, %vs
   %bits16 = bitcast <16 x i1> %vany to i16
   %bits = zext i16 %bits16 to i32
   %none = icmp eq i32 %bits, 0
@@ -3032,11 +3030,10 @@ loop:
   %i = phi i64 [ %start, %entry ], [ %next, %plain ]
   %p = getelementptr i8, ptr %data, i64 %i
   %v = load <16 x i8>, ptr %p, align 1
-  %vq = icmp eq <16 x i8> %v, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+  %vx = xor <16 x i8> %v, <i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2, i8 2>
+  %vqc = icmp ule <16 x i8> %vx, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
   %vs = icmp eq <16 x i8> %v, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
-  %vc = icmp ult <16 x i8> %v, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
-  %vqs = or <16 x i1> %vq, %vs
-  %vany = or <16 x i1> %vqs, %vc
+  %vany = or <16 x i1> %vqc, %vs
   %bits16 = bitcast <16 x i1> %vany to i16
   %none = icmp eq i16 %bits16, 0
   br i1 %none, label %plain, label %hit
