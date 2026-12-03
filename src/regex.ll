@@ -2649,6 +2649,124 @@ finish:
   ret ptr %out
 }
 
+
+; test(re) for a string pattern free of regex syntax, with no flags: whether
+; its bytes occur in the input (1 or 0), or -1 when the pattern needs the
+; regex engine. Strings are valid UTF-8, so a byte match is a codepoint match.
+define internal i32 @rx_literal_test(ptr %input, ptr %pattern) {
+entry:
+  %ptag = call i32 @b_tag(ptr %pattern)
+  %pstring = icmp eq i32 %ptag, 4
+  br i1 %pstring, label %scanpattern, label %general
+scanpattern:
+  %pd = call ptr @b_data(ptr %pattern)
+  %pn = call i64 @b_len(ptr %pattern)
+  br label %ploop
+ploop:
+  %pi = phi i64 [ 0, %scanpattern ], [ %pinext, %pplain ]
+  %pdone = icmp eq i64 %pi, %pn
+  br i1 %pdone, label %search, label %pbyte
+pbyte:
+  %pp = getelementptr i8, ptr %pd, i64 %pi
+  %pc = load i8, ptr %pp
+  switch i8 %pc, label %pplain [ i8 92, label %general i8 46, label %general i8 94, label %general i8 36, label %general i8 124, label %general i8 63, label %general i8 42, label %general i8 43, label %general i8 40, label %general i8 41, label %general i8 91, label %general i8 93, label %general i8 123, label %general i8 125, label %general ]
+pplain:
+  %pinext = add i64 %pi, 1
+  br label %ploop
+search:
+  %sd = call ptr @b_data(ptr %input)
+  %sn = call i64 @b_len(ptr %input)
+  %emptypattern = icmp eq i64 %pn, 0
+  br i1 %emptypattern, label %yes, label %fits
+fits:
+  %toolong = icmp ugt i64 %pn, %sn
+  br i1 %toolong, label %no, label %prepare
+prepare:
+  %last = sub i64 %sn, %pn
+  %first = load i8, ptr %pd
+  %fins = insertelement <16 x i8> poison, i8 %first, i64 0
+  %fvec = shufflevector <16 x i8> %fins, <16 x i8> poison, <16 x i32> zeroinitializer
+  br label %block
+block:
+  %bi = phi i64 [ 0, %prepare ], [ %binext, %blocknext ]
+  %bpast = icmp ugt i64 %bi, %last
+  br i1 %bpast, label %no, label %blockfits
+blockfits:
+  %bend = add i64 %bi, 16
+  %bvec = icmp ule i64 %bend, %sn
+  br i1 %bvec, label %vector, label %scalar
+vector:
+  %vp = getelementptr i8, ptr %sd, i64 %bi
+  %v = load <16 x i8>, ptr %vp, align 1
+  %eq = icmp eq <16 x i8> %v, %fvec
+  %bits16 = bitcast <16 x i1> %eq to i16
+  %bits = zext i16 %bits16 to i32
+  br label %candidates
+candidates:
+  %cbits = phi i32 [ %bits, %vector ], [ %crest, %candidatenext ]
+  %cnone = icmp eq i32 %cbits, 0
+  br i1 %cnone, label %blocknext, label %candidate
+candidate:
+  %cidx = call i32 @llvm.cttz.i32(i32 %cbits, i1 true)
+  %cidx64 = zext i32 %cidx to i64
+  %cpos = add i64 %bi, %cidx64
+  %cinrange = icmp ule i64 %cpos, %last
+  br i1 %cinrange, label %verify, label %no
+verify:
+  %cp = getelementptr i8, ptr %sd, i64 %cpos
+  %same = call i1 @rx_bytes_equal(ptr %cp, ptr %pd, i64 %pn)
+  br i1 %same, label %yes, label %candidatenext
+candidatenext:
+  %cminus = sub i32 %cbits, 1
+  %crest = and i32 %cbits, %cminus
+  br label %candidates
+blocknext:
+  %binext = add i64 %bi, 16
+  br label %block
+scalar:
+  %si = phi i64 [ %bi, %blockfits ], [ %sinext, %scalarnext ]
+  %spast = icmp ugt i64 %si, %last
+  br i1 %spast, label %no, label %scalarbody
+scalarbody:
+  %sp = getelementptr i8, ptr %sd, i64 %si
+  %ssame = call i1 @rx_bytes_equal(ptr %sp, ptr %pd, i64 %pn)
+  br i1 %ssame, label %yes, label %scalarnext
+scalarnext:
+  %sinext = add i64 %si, 1
+  br label %scalar
+yes:
+  ret i32 1
+no:
+  ret i32 0
+general:
+  ret i32 -1
+}
+
+define internal i1 @rx_bytes_equal(ptr %a, ptr %b, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %same ]
+  %done = icmp eq i64 %i, %n
+  br i1 %done, label %yes, label %body
+body:
+  %ap = getelementptr i8, ptr %a, i64 %i
+  %bp = getelementptr i8, ptr %b, i64 %i
+  %ac = load i8, ptr %ap
+  %bc = load i8, ptr %bp
+  %eq = icmp eq i8 %ac, %bc
+  br i1 %eq, label %same, label %no
+same:
+  %next = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+declare i32 @llvm.cttz.i32(i32, i1)
+
 define ptr @j_regex_builtin(ptr %name, ptr %args, ptr %input, ptr %env) {
 entry:
   %id = call i32 @b_find(ptr %name, ptr @rx_names)
@@ -2701,9 +2819,9 @@ patternpair:
 patternplain:
   br label %flagloop
 flagloop:
-  %pattern = phi ptr [ %pp, %patternpair ], [ %pv, %patternplain ], [ %pattern, %execute ]
-  %pairflags = phi ptr [ %pf, %patternpair ], [ null, %patternplain ], [ %pairflags, %execute ]
-  %fi = phi i64 [ 0, %patternpair ], [ 0, %patternplain ], [ %fnext, %execute ]
+  %pattern = phi ptr [ %pp, %patternpair ], [ %pv, %patternplain ], [ %pattern, %execute ], [ %pattern, %literaldone ]
+  %pairflags = phi ptr [ %pf, %patternpair ], [ null, %patternplain ], [ %pairflags, %execute ], [ %pairflags, %literaldone ]
+  %fi = phi i64 [ 0, %patternpair ], [ 0, %patternplain ], [ %fnext, %execute ], [ %lnext, %literaldone ]
   %fdone = icmp uge i64 %fi, %fn
   br i1 %fdone, label %patternnext, label %flagone
 flagone:
@@ -2717,6 +2835,21 @@ flagone:
   %global = or i1 %global0, %isgsub
   %gbit = select i1 %global, i32 16, i32 0
   %flags = or i32 %baseflags, %gbit
+  %istest = icmp eq i32 %id, 1
+  %noflags = icmp eq i32 %flags, 0
+  %plaintest = and i1 %istest, %noflags
+  br i1 %plaintest, label %literaltry, label %general
+literaltry:
+  %literal = call i32 @rx_literal_test(ptr %input, ptr %pattern)
+  %isliteral = icmp sge i32 %literal, 0
+  br i1 %isliteral, label %literaldone, label %general
+literaldone:
+  %found = icmp eq i32 %literal, 1
+  %foundv = call ptr @j_bool(i1 %found)
+  call void @j_push(ptr %out, ptr %foundv)
+  %lnext = add i64 %fi, 1
+  br label %flagloop
+general:
   %ctx = call ptr @rx_context(ptr %input, i32 %flags)
   %matches = call ptr @rx_matches(ptr %pattern, ptr %ctx)
   %err = load ptr, ptr @j_error

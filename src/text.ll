@@ -662,9 +662,30 @@ valid:
   %lo = select i1 %upper, i8 97, i8 65
   %hi = select i1 %upper, i8 122, i8 90
   %delta = select i1 %upper, i8 -32, i8 32
-  br label %prescan
+  %loins = insertelement <16 x i8> poison, i8 %lo, i64 0
+  %lov = shufflevector <16 x i8> %loins, <16 x i8> poison, <16 x i32> zeroinitializer
+  %deltains = insertelement <16 x i8> poison, i8 %delta, i64 0
+  %deltav = shufflevector <16 x i8> %deltains, <16 x i8> poison, <16 x i32> zeroinitializer
+  br label %vprescan
+; Sixteen bytes at a time: a letter to change is (c - lo) < 26 unsigned.
+vprescan:
+  %vi = phi i64 [ 0, %valid ], [ %vinext, %vnone ]
+  %vlimit = add i64 %vi, 16
+  %vfits = icmp ule i64 %vlimit, %n
+  br i1 %vfits, label %vbody, label %prescan
+vbody:
+  %vp = getelementptr i8, ptr %s, i64 %vi
+  %v = load <16 x i8>, ptr %vp, align 1
+  %vrel = sub <16 x i8> %v, %lov
+  %vletter = icmp ult <16 x i8> %vrel, <i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26>
+  %vbits = bitcast <16 x i1> %vletter to i16
+  %vany = icmp ne i16 %vbits, 0
+  br i1 %vany, label %alloc, label %vnone
+vnone:
+  %vinext = add i64 %vi, 16
+  br label %vprescan
 prescan:
-  %pi = phi i64 [0, %valid], [%pnext, %pno]
+  %pi = phi i64 [%vi, %vprescan], [%pnext, %pno]
   %pmore = icmp ult i64 %pi, %n
   br i1 %pmore, label %pbody, label %sameout
 pbody:
@@ -688,9 +709,25 @@ alloc:
   %odata = getelementptr %V, ptr %out, i32 0, i32 5
   store i64 %n, ptr %olen
   store ptr %data, ptr %odata
-  br label %loop
+  br label %vloop
+vloop:
+  %ci = phi i64 [0, %alloc], [%cinext, %vconvert]
+  %climit = add i64 %ci, 16
+  %cfits = icmp ule i64 %climit, %n
+  br i1 %cfits, label %vconvert, label %loop
+vconvert:
+  %csrc = getelementptr i8, ptr %s, i64 %ci
+  %cdst = getelementptr i8, ptr %data, i64 %ci
+  %cv = load <16 x i8>, ptr %csrc, align 1
+  %crel = sub <16 x i8> %cv, %lov
+  %cletter = icmp ult <16 x i8> %crel, <i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26, i8 26>
+  %cadd = select <16 x i1> %cletter, <16 x i8> %deltav, <16 x i8> zeroinitializer
+  %cres = add <16 x i8> %cv, %cadd
+  store <16 x i8> %cres, ptr %cdst, align 1
+  %cinext = add i64 %ci, 16
+  br label %vloop
 loop:
-  %i = phi i64 [0, %alloc], [%next, %body]
+  %i = phi i64 [%ci, %vloop], [%next, %body]
   %more = icmp slt i64 %i, %n
   br i1 %more, label %body, label %done
 body:

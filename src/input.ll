@@ -1,5 +1,5 @@
 %IV = type { i32, i32, double, i64, i64, ptr, ptr }
-%Input = type { ptr, i64, i32, i32, ptr, ptr, i64, i64, i64, i64, i64, i32, i1, i1, i1, i1, i1, i1, i1, i8, ptr, i64, i64, i32, ptr }
+%Input = type { ptr, i64, i32, i32, ptr, ptr, i64, i64, i64, i64, i64, i32, i1, i1, i1, i1, i1, i1, i1, i8, ptr, i64, i64, i32, ptr, ptr, i64 }
 %InputFrame = type { i32, i32, i64, ptr, ptr }
 %InputBuffer = type { ptr, i64, i64 }
 
@@ -9,6 +9,13 @@
 @j_parse_error_message = external global ptr
 @j_parse_error_path = external global ptr
 @in_scratch_data = internal global ptr null
+@in_plan = internal global ptr null
+@in_format = internal global ptr null
+@in_format_flags = internal global i32 0
+; Returned instead of a value when the reader has already written the next
+; input, formatted, into the buffer given to j_input_format.
+@j_input_formatted = global %IV zeroinitializer
+@j_parse_newline = external global i1
 @in_scratch_cap = internal global i64 0
 @mtrt_errno_EINTR = external constant i32
 @in_dash = private constant [2 x i8] c"-\00"
@@ -59,6 +66,8 @@ declare ptr @j_at(ptr, i64)
 declare ptr @j_object()
 declare void @j_put(ptr, ptr, ptr)
 declare ptr @j_parse(ptr, i64, ptr)
+declare ptr @j_parse_project(ptr, i64, ptr, ptr)
+declare i64 @j_reformat(ptr, i64, i64, ptr, i32)
 declare ptr @j_dump(ptr, i32)
 declare void @j_fail(ptr)
 declare void @j_copy(ptr, ptr, i64)
@@ -74,6 +83,10 @@ declare i64 @read(i32, ptr, i64)
 declare i64 @write(i32, ptr, i64)
 declare i32 @open(ptr, i32, i32)
 declare i32 @close(i32)
+declare i32 @fstat(i32, ptr)
+declare i64 @mmap(i64, i64, i32, i32, i32, i64)
+declare i32 @munmap(i64, i64)
+declare i32 @madvise(i64, i64, i32)
 
 define internal i64 @in_len(ptr %value) {
   %p = getelementptr %IV, ptr %value, i32 0, i32 3
@@ -155,8 +168,104 @@ define internal void @in_io_error(ptr %reader) {
   ret void
 }
 
+; Regular files are mapped whole, so a value never straddles a refill boundary.
+; The mapping replaces the permanent refill buffer until the file is closed.
+define internal void @in_map(ptr %reader, i32 %fd) {
+entry:
+  %record = alloca [16 x i64], align 8
+  %status = call i32 @fstat(i32 %fd, ptr %record)
+  %ok = icmp eq i32 %status, 0
+  br i1 %ok, label %inspect, label %done
+inspect:
+  %modep = getelementptr i8, ptr %record, i64 24
+  %mode = load i32, ptr %modep
+  %type = and i32 %mode, 61440
+  %regular = icmp eq i32 %type, 32768
+  %sizep = getelementptr i8, ptr %record, i64 48
+  %size = load i64, ptr %sizep
+  %nonempty = icmp sgt i64 %size, 0
+  %candidate = and i1 %regular, %nonempty
+  br i1 %candidate, label %map, label %done
+; The file is mapped over a zeroed reservation one page longer, so at least
+; a page of zero bytes follows the data and parsers may read past the end.
+map:
+  %pageplus = add i64 %size, 4095
+  %pages = and i64 %pageplus, -4096
+  %reserve = add i64 %pages, 4096
+  %area = call i64 @mmap(i64 0, i64 %reserve, i32 1, i32 34, i32 -1, i64 0)
+  %areafailed = icmp slt i64 %area, 0
+  br i1 %areafailed, label %done, label %overlay
+overlay:
+  %address = call i64 @mmap(i64 %area, i64 %size, i32 1, i32 18, i32 %fd, i64 0)
+  %failed = icmp ne i64 %address, %area
+  br i1 %failed, label %release, label %install
+release:
+  %released = call i32 @munmap(i64 %area, i64 %reserve)
+  br label %done
+install:
+  %ignored = call i32 @madvise(i64 %address, i64 %size, i32 2)
+  %bufferp = getelementptr %Input, ptr %reader, i32 0, i32 5
+  %savedp = getelementptr %Input, ptr %reader, i32 0, i32 25
+  %mappedp = getelementptr %Input, ptr %reader, i32 0, i32 26
+  %buffer = load ptr, ptr %bufferp
+  store ptr %buffer, ptr %savedp
+  %base = inttoptr i64 %address to ptr
+  store ptr %base, ptr %bufferp
+  store i64 %reserve, ptr %mappedp
+  %posp = getelementptr %Input, ptr %reader, i32 0, i32 6
+  store i64 0, ptr %posp
+  %endp = getelementptr %Input, ptr %reader, i32 0, i32 7
+  store i64 %size, ptr %endp
+  %eofp = getelementptr %Input, ptr %reader, i32 0, i32 13
+  store i1 true, ptr %eofp
+  br label %done
+done:
+  ret void
+}
+
+define internal void @in_unmap(ptr %reader) {
+entry:
+  %mappedp = getelementptr %Input, ptr %reader, i32 0, i32 26
+  %size = load i64, ptr %mappedp
+  %mapped = icmp ne i64 %size, 0
+  br i1 %mapped, label %release, label %done
+release:
+  %bufferp = getelementptr %Input, ptr %reader, i32 0, i32 5
+  %savedp = getelementptr %Input, ptr %reader, i32 0, i32 25
+  %base = load ptr, ptr %bufferp
+  %address = ptrtoint ptr %base to i64
+  %ignored = call i32 @munmap(i64 %address, i64 %size)
+  %saved = load ptr, ptr %savedp
+  store ptr %saved, ptr %bufferp
+  store i64 0, ptr %mappedp
+  %posp = getelementptr %Input, ptr %reader, i32 0, i32 6
+  store i64 0, ptr %posp
+  %endp = getelementptr %Input, ptr %reader, i32 0, i32 7
+  store i64 0, ptr %endp
+  br label %done
+done:
+  ret void
+}
+
+; Restricts top-level values read from mapped files to the members named by
+; a projection plan (see project.ll); null parses every value in full.
+; Top-level values from mapped files are written, formatted for output, into
+; %buffer ({ ptr, i64, i64 }) and returned as @j_input_formatted when they
+; can be; null turns this off. %flags: 1 for indented output.
+define void @j_input_format(ptr %buffer, i32 %flags) {
+  store ptr %buffer, ptr @in_format
+  store i32 %flags, ptr @in_format_flags
+  ret void
+}
+
+define void @j_input_project(ptr %plan) {
+  store ptr %plan, ptr @in_plan
+  ret void
+}
+
 define void @j_input_close(ptr %reader) {
 entry:
+  call void @in_unmap(ptr %reader)
   %fdp = getelementptr %Input, ptr %reader, i32 0, i32 3
   %fd = load i32, ptr %fdp
   store i32 -1, ptr %fdp
@@ -258,6 +367,7 @@ opened:
   store i1 false, ptr %dirtyp
   %bomp = getelementptr %Input, ptr %reader, i32 0, i32 19
   store i8 0, ptr %bomp
+  call void @in_map(ptr %reader, i32 %descriptor)
   br label %yes
 error:
   %enp = getelementptr %Input, ptr %reader, i32 0, i32 4
@@ -1281,9 +1391,120 @@ statecheck:
   %ndnostream = xor i1 %stream, true
   %ndmode = and i1 %ndnoseq, %ndnostream
   %ndtry = and i1 %top, %ndmode
-  br i1 %ndtry, label %ndline, label %nddecide
+  br i1 %ndtry, label %mdcheck, label %nddecide
 nddecide:
   br i1 %top, label %value, label %state
+mdcheck:
+  %mdsizep = getelementptr %Input, ptr %reader, i32 0, i32 26
+  %mdsize = load i64, ptr %mdsizep
+  %mdmapped = icmp ne i64 %mdsize, 0
+  br i1 %mdmapped, label %mdparse, label %ndline
+mdparse:
+  %mdposp = getelementptr %Input, ptr %reader, i32 0, i32 6
+  %mdendp = getelementptr %Input, ptr %reader, i32 0, i32 7
+  %mdbufp = getelementptr %Input, ptr %reader, i32 0, i32 5
+  %mdpos = load i64, ptr %mdposp
+  %mdend = load i64, ptr %mdendp
+  %mdbuf = load ptr, ptr %mdbufp
+  %mde0 = load ptr, ptr @j_error
+  store ptr %mde0, ptr %ndole
+  %mdm0 = load ptr, ptr @j_parse_error_message
+  store ptr %mdm0, ptr %ndolm
+  %mdo0 = load i64, ptr @j_parse_error_offset
+  store i64 %mdo0, ptr %ndolo
+  %mdf0 = load i1, ptr @j_parse_error_eof
+  store i1 %mdf0, ptr %ndolef
+  %mdp0 = load ptr, ptr @j_parse_error_path
+  store ptr %mdp0, ptr %ndolep
+  %mdslice = getelementptr i8, ptr %mdbuf, i64 %mdpos
+  %mdlen = sub i64 %mdend, %mdpos
+  store i1 false, ptr @j_parse_newline
+  %mdformat = load ptr, ptr @in_format
+  %mdformatting = icmp ne ptr %mdformat, null
+  br i1 %mdformatting, label %mdtryformat, label %mdplancheck
+mdtryformat:
+  %mdflenp = getelementptr { ptr, i64, i64 }, ptr %mdformat, i32 0, i32 1
+  store i64 0, ptr %mdflenp
+  %mdfflags = load i32, ptr @in_format_flags
+  %mdfused = call i64 @j_reformat(ptr %mdslice, i64 %mdlen, i64 0, ptr %mdformat, i32 %mdfflags)
+  %mdfok = icmp sge i64 %mdfused, 0
+  br i1 %mdfok, label %mdformatted, label %mdformatfail
+mdformatted:
+  store i64 %mdfused, ptr %ndoff
+  br label %mdgot
+mdformatfail:
+  store i64 0, ptr %mdflenp
+  store i1 false, ptr @j_parse_newline
+  br label %mdplancheck
+mdplancheck:
+  %mdplan = load ptr, ptr @in_plan
+  %mdplanned = icmp ne ptr %mdplan, null
+  br i1 %mdplanned, label %mdproject, label %mdfull
+mdproject:
+  store i64 0, ptr %ndoff
+  %mdpval = call ptr @j_parse_project(ptr %mdslice, i64 %mdlen, ptr %ndoff, ptr %mdplan)
+  %mdpok = icmp ne ptr %mdpval, null
+  br i1 %mdpok, label %mdgot, label %mdprojectfail
+mdprojectfail:
+  %mdpe = load ptr, ptr %ndole
+  store ptr %mdpe, ptr @j_error
+  br label %mdfull
+mdfull:
+  store i64 0, ptr %ndoff
+  %mdfval = call ptr @j_parse(ptr %mdslice, i64 %mdlen, ptr %ndoff)
+  br label %mdgot
+mdgot:
+  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ], [ @j_input_formatted, %mdformatted ]
+  %mdok = icmp ne ptr %mdval, null
+  br i1 %mdok, label %mdused, label %ndrestore
+mdused:
+  %mdcount = load i64, ptr %ndoff
+  %mdnonzero = icmp ugt i64 %mdcount, 0
+  %mdwithin = icmp ule i64 %mdcount, %mdlen
+  %mdsane = and i1 %mdnonzero, %mdwithin
+  br i1 %mdsane, label %mdtail, label %ndrestore
+mdtail:
+  %mdnext = add i64 %mdpos, %mdcount
+  %mdall = icmp eq i64 %mdnext, %mdend
+  br i1 %mdall, label %mdaccept, label %mdboundary
+mdboundary:
+  %mdbp = getelementptr i8, ptr %mdbuf, i64 %mdnext
+  %mdb = load i8, ptr %mdbp
+  %mdsp = icmp eq i8 %mdb, 32
+  %mdtab = icmp eq i8 %mdb, 9
+  %mdcr = icmp eq i8 %mdb, 13
+  %mdlf = icmp eq i8 %mdb, 10
+  %mdw1 = or i1 %mdsp, %mdtab
+  %mdw2 = or i1 %mdcr, %mdlf
+  %mdws = or i1 %mdw1, %mdw2
+  br i1 %mdws, label %mdaccept, label %ndrestore
+mdaccept:
+  %mdspans = load i1, ptr @j_parse_newline
+  br i1 %mdspans, label %mdcountlines, label %mdcounted
+mdcountlines:
+  %mdcountedlines = call i64 @in_count_lines(ptr %mdslice, i64 %mdcount)
+  br label %mdcounted
+mdcounted:
+  %mdlines = phi i64 [ 0, %mdaccept ], [ %mdcountedlines, %mdcountlines ]
+  %mdhaslines = icmp ne i64 %mdlines, 0
+  %mdlinep = getelementptr %Input, ptr %reader, i32 0, i32 8
+  %mdcolp = getelementptr %Input, ptr %reader, i32 0, i32 9
+  %mdline = load i64, ptr %mdlinep
+  %mdnewline = add i64 %mdline, %mdlines
+  store i64 %mdnewline, ptr %mdlinep
+  br i1 %mdhaslines, label %mdtailcol, label %mdplaincol
+mdtailcol:
+  %mdtailv = call i64 @in_tail_column(ptr %mdslice, i64 %mdcount)
+  store i64 %mdtailv, ptr %mdcolp
+  br label %mdfinish
+mdplaincol:
+  %mdcol = load i64, ptr %mdcolp
+  %mdplain = add i64 %mdcol, %mdcount
+  store i64 %mdplain, ptr %mdcolp
+  br label %mdfinish
+mdfinish:
+  store i64 %mdnext, ptr %mdposp
+  br label %nddone
 ndline:
   %ndposp = getelementptr %Input, ptr %reader, i32 0, i32 6
   %ndendp = getelementptr %Input, ptr %reader, i32 0, i32 7
@@ -1358,6 +1579,7 @@ ndall:
   store i64 0, ptr %ndcolp3
   br label %nddone
 nddone:
+  %ndresult = phi ptr [ %ndval, %ndthrough ], [ %ndval, %ndall ], [ %mdval, %mdfinish ]
   br label %returned
 ndrestore:
   %ndle1 = load ptr, ptr %ndole
@@ -1593,7 +1815,7 @@ commitvalue:
   %completedroot = icmp eq i64 %afterdepth, 0
   br i1 %completedroot, label %returned, label %loop
 returned:
-  %result = phi ptr [ %ending, %streamclose ], [ %pair, %streampair ], [ %accepted, %commitvalue ], [ %ndval, %nddone ]
+  %result = phi ptr [ %ending, %streamclose ], [ %pair, %streampair ], [ %accepted, %commitvalue ], [ %ndresult, %nddone ]
   %lineno = getelementptr %Input, ptr %reader, i32 0, i32 8
   %line = call i64 @in_position_line(ptr %reader)
   %lastp = getelementptr %Input, ptr %reader, i32 0, i32 10
@@ -1629,6 +1851,112 @@ ioerror:
   br label %finish
 finish:
   ret ptr null
+}
+
+; Counts line feeds sixteen bytes at a time; lane counters are folded every
+; 255 blocks so the byte lanes cannot wrap.
+define internal i64 @in_count_lines(ptr %data, i64 %length) {
+entry:
+  br label %outer
+outer:
+  %oi = phi i64 [ 0, %entry ], [ %ii, %fold ]
+  %ocount = phi i64 [ 0, %entry ], [ %folded, %fold ]
+  %oroom = add i64 %oi, 16
+  %ofits = icmp ule i64 %oroom, %length
+  br i1 %ofits, label %inner, label %loop
+inner:
+  %ii = phi i64 [ %oi, %outer ], [ %inext, %innernext ]
+  %iblocks = phi i32 [ 0, %outer ], [ %iblocksnext, %innernext ]
+  %iacc = phi <16 x i8> [ zeroinitializer, %outer ], [ %iaccnext, %innernext ]
+  %ilimit = add i64 %ii, 16
+  %ifits = icmp ule i64 %ilimit, %length
+  %iroom = icmp ult i32 %iblocks, 255
+  %igo = and i1 %ifits, %iroom
+  br i1 %igo, label %innerbody, label %fold
+innerbody:
+  %quad = add i64 %ii, 64
+  %quadfits = icmp ule i64 %quad, %length
+  %quadroom = icmp ult i32 %iblocks, 252
+  %quadgo = and i1 %quadfits, %quadroom
+  br i1 %quadgo, label %quadbody, label %singlebody
+quadbody:
+  %qp0 = getelementptr i8, ptr %data, i64 %ii
+  %qp1 = getelementptr i8, ptr %qp0, i64 16
+  %qp2 = getelementptr i8, ptr %qp0, i64 32
+  %qp3 = getelementptr i8, ptr %qp0, i64 48
+  %q0 = load <16 x i8>, ptr %qp0, align 1
+  %q1 = load <16 x i8>, ptr %qp1, align 1
+  %q2 = load <16 x i8>, ptr %qp2, align 1
+  %q3 = load <16 x i8>, ptr %qp3, align 1
+  %e0 = icmp eq <16 x i8> %q0, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %e1 = icmp eq <16 x i8> %q1, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %e2 = icmp eq <16 x i8> %q2, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %e3 = icmp eq <16 x i8> %q3, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %z0 = zext <16 x i1> %e0 to <16 x i8>
+  %z1 = zext <16 x i1> %e1 to <16 x i8>
+  %z2 = zext <16 x i1> %e2 to <16 x i8>
+  %z3 = zext <16 x i1> %e3 to <16 x i8>
+  %s01 = add <16 x i8> %z0, %z1
+  %s23 = add <16 x i8> %z2, %z3
+  %s0123 = add <16 x i8> %s01, %s23
+  %qacc = add <16 x i8> %iacc, %s0123
+  %qblocks = add i32 %iblocks, 4
+  br label %innernext
+singlebody:
+  %vp = getelementptr i8, ptr %data, i64 %ii
+  %v = load <16 x i8>, ptr %vp, align 1
+  %vlf = icmp eq <16 x i8> %v, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %vone = zext <16 x i1> %vlf to <16 x i8>
+  %sacc = add <16 x i8> %iacc, %vone
+  %sblocks = add i32 %iblocks, 1
+  br label %innernext
+innernext:
+  %iaccnext = phi <16 x i8> [ %qacc, %quadbody ], [ %sacc, %singlebody ]
+  %iblocksnext = phi i32 [ %qblocks, %quadbody ], [ %sblocks, %singlebody ]
+  %step = phi i64 [ 64, %quadbody ], [ 16, %singlebody ]
+  %inext = add i64 %ii, %step
+  br label %inner
+fold:
+  %wide = zext <16 x i8> %iacc to <16 x i64>
+  %part = call i64 @llvm.vector.reduce.add.v16i64(<16 x i64> %wide)
+  %folded = add i64 %ocount, %part
+  br label %outer
+loop:
+  %i = phi i64 [ %oi, %outer ], [ %next, %body ]
+  %count = phi i64 [ %ocount, %outer ], [ %sum, %body ]
+  %done = icmp uge i64 %i, %length
+  br i1 %done, label %exit, label %body
+body:
+  %p = getelementptr i8, ptr %data, i64 %i
+  %c = load i8, ptr %p
+  %lf = icmp eq i8 %c, 10
+  %one = zext i1 %lf to i64
+  %sum = add i64 %count, %one
+  %next = add i64 %i, 1
+  br label %loop
+exit:
+  ret i64 %count
+}
+
+declare i64 @llvm.vector.reduce.add.v16i64(<16 x i64>)
+
+; Column after the last line feed in a span known to contain one.
+define internal i64 @in_tail_column(ptr %data, i64 %length) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ %length, %entry ], [ %prev, %body ]
+  %prev = sub i64 %i, 1
+  %p = getelementptr i8, ptr %data, i64 %prev
+  %c = load i8, ptr %p
+  %lf = icmp eq i8 %c, 10
+  br i1 %lf, label %found, label %body
+body:
+  %empty = icmp eq i64 %prev, 0
+  br i1 %empty, label %found, label %loop
+found:
+  %column = sub i64 %length, %i
+  ret i64 %column
 }
 
 define internal void @in_discard_chunk(ptr %reader) {

@@ -187,13 +187,152 @@ entry:
   ret ptr %r
 }
 
+; Memo for b_find: 512 sets of two entries { table, name length, name bytes
+; zero-padded to 24, id }, the most recent first. A hit requires the same
+; table and identical name bytes, so it returns exactly what the scan would;
+; longer names and empty names are not cached.
+@b_find_cache = internal global [1024 x { ptr, i64, [3 x i64], i32 }] zeroinitializer
+
 define i32 @b_find(ptr %name, ptr %table) {
 entry:
   %nlen = call i64 @b_len(ptr %name)
   %nempty = icmp eq i64 %nlen, 0
-  br i1 %nempty, label %missing, label %preloop
-preloop:
+  br i1 %nempty, label %missing, label %cachecheck
+cachecheck:
   %ndata = call ptr @b_data(ptr %name)
+  %cacheable = icmp ule i64 %nlen, 24
+  br i1 %cacheable, label %cachekey, label %preloop
+cachekey:
+  %w0 = call i64 @b_name_word(ptr %ndata, i64 %nlen, i64 0)
+  %w1 = call i64 @b_name_word(ptr %ndata, i64 %nlen, i64 8)
+  %w2 = call i64 @b_name_word(ptr %ndata, i64 %nlen, i64 16)
+  %tableaddr = ptrtoint ptr %table to i64
+  %tmix = mul i64 %tableaddr, 2654435761
+  %h0 = xor i64 %w0, %tmix
+  %h1 = mul i64 %w1, 31
+  %h2 = mul i64 %w2, 961
+  %h01 = add i64 %h0, %h1
+  %h012 = add i64 %h01, %h2
+  %hl = xor i64 %h012, %nlen
+  %hm = mul i64 %hl, -7046029254386353131
+  %set = lshr i64 %hm, 55
+  %way0 = shl i64 %set, 1
+  %way1 = or i64 %way0, 1
+  %e0 = getelementptr [1024 x { ptr, i64, [3 x i64], i32 }], ptr @b_find_cache, i64 0, i64 %way0
+  %e1 = getelementptr [1024 x { ptr, i64, [3 x i64], i32 }], ptr @b_find_cache, i64 0, i64 %way1
+  %hit0 = call i1 @b_find_entry_matches(ptr %e0, ptr %table, i64 %nlen, i64 %w0, i64 %w1, i64 %w2)
+  br i1 %hit0, label %cached0, label %check1
+cached0:
+  %id0p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 3
+  %id0 = load i32, ptr %id0p
+  ret i32 %id0
+check1:
+  %hit1 = call i1 @b_find_entry_matches(ptr %e1, ptr %table, i64 %nlen, i64 %w0, i64 %w1, i64 %w2)
+  br i1 %hit1, label %cached1, label %cachedscan
+cached1:
+  %id1p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e1, i32 0, i32 3
+  %id1 = load i32, ptr %id1p
+  ret i32 %id1
+cachedscan:
+  %sid = call i32 @b_find_scan(ptr %name, ptr %table, i64 %nlen, ptr %ndata)
+  call void @j_copy(ptr %e1, ptr %e0, i64 48)
+  %etablep = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 0
+  %elenp = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 1
+  %ew0p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 2, i32 0
+  %ew1p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 2, i32 1
+  %ew2p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 2, i32 2
+  %eidp = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e0, i32 0, i32 3
+  store ptr %table, ptr %etablep
+  store i64 %nlen, ptr %elenp
+  store i64 %w0, ptr %ew0p
+  store i64 %w1, ptr %ew1p
+  store i64 %w2, ptr %ew2p
+  store i32 %sid, ptr %eidp
+  ret i32 %sid
+preloop:
+  %lid = call i32 @b_find_scan(ptr %name, ptr %table, i64 %nlen, ptr %ndata)
+  ret i32 %lid
+missing:
+  ret i32 -1
+}
+
+define internal i1 @b_find_entry_matches(ptr %e, ptr %table, i64 %nlen, i64 %w0, i64 %w1, i64 %w2) alwaysinline {
+entry:
+  %etablep = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e, i32 0, i32 0
+  %elenp = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e, i32 0, i32 1
+  %ew0p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e, i32 0, i32 2, i32 0
+  %ew1p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e, i32 0, i32 2, i32 1
+  %ew2p = getelementptr { ptr, i64, [3 x i64], i32 }, ptr %e, i32 0, i32 2, i32 2
+  %etable = load ptr, ptr %etablep
+  %elen = load i64, ptr %elenp
+  %ew0 = load i64, ptr %ew0p
+  %ew1 = load i64, ptr %ew1p
+  %ew2 = load i64, ptr %ew2p
+  %sametable = icmp eq ptr %etable, %table
+  %samelen = icmp eq i64 %elen, %nlen
+  %x0 = xor i64 %ew0, %w0
+  %x1 = xor i64 %ew1, %w1
+  %x2 = xor i64 %ew2, %w2
+  %x01 = or i64 %x0, %x1
+  %x = or i64 %x01, %x2
+  %samebytes = icmp eq i64 %x, 0
+  %k1 = and i1 %sametable, %samelen
+  %hit = and i1 %k1, %samebytes
+  ret i1 %hit
+}
+
+; Eight name bytes starting at %at, zero beyond the name's length. Read as
+; one word when that cannot cross a page boundary.
+define internal i64 @b_name_word(ptr %data, i64 %length, i64 %at) alwaysinline {
+entry:
+  %inside = icmp ult i64 %at, %length
+  br i1 %inside, label %some, label %zero
+zero:
+  ret i64 0
+some:
+  %p = getelementptr i8, ptr %data, i64 %at
+  %addr = ptrtoint ptr %p to i64
+  %pageoff = and i64 %addr, 4095
+  %safe = icmp ule i64 %pageoff, 4088
+  br i1 %safe, label %word, label %bytes
+word:
+  %w = load i64, ptr %p, align 1
+  %left = sub i64 %length, %at
+  %full = icmp uge i64 %left, 8
+  %bits = shl i64 %left, 3
+  %partial = shl i64 1, %bits
+  %partialmask = sub i64 %partial, 1
+  %mask = select i1 %full, i64 -1, i64 %partialmask
+  %masked = and i64 %w, %mask
+  ret i64 %masked
+bytes:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %bytes ], [ %next, %body ]
+  %acc = phi i64 [ 0, %bytes ], [ %accnext, %body ]
+  %done = icmp eq i64 %i, 8
+  br i1 %done, label %exit, label %check
+check:
+  %pos = add i64 %at, %i
+  %within = icmp ult i64 %pos, %length
+  br i1 %within, label %body, label %exit
+body:
+  %bp = getelementptr i8, ptr %data, i64 %pos
+  %b = load i8, ptr %bp
+  %bw = zext i8 %b to i64
+  %shift = shl i64 %i, 3
+  %placed = shl i64 %bw, %shift
+  %accnext = or i64 %acc, %placed
+  %next = add i64 %i, 1
+  br label %loop
+exit:
+  ret i64 %acc
+}
+
+define internal i32 @b_find_scan(ptr %name, ptr %table, i64 %nlen, ptr %ndata) {
+entry:
+  br label %preloop
+preloop:
   %c0 = load i8, ptr %ndata
   br label %loop
 loop:
