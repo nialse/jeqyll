@@ -40,7 +40,7 @@ declare i64 @read(i32, ptr, i64)
 declare i32 @close(i32)
 declare i32 @nanosleep(ptr, ptr)
 declare void @_exit(i32) noreturn
-declare i16 @llvm.cttz.i16(i16, i1)
+declare i32 @llvm.cttz.i32(i32, i1)
 declare i16 @llvm.ctpop.i16(i16)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
@@ -203,17 +203,17 @@ loop:
   br i1 %inside, label %body, label %none
 body:
   %p = getelementptr i8, ptr %data, i64 %i
-  %v = load <16 x i8>, ptr %p, align 1
-  %eq = icmp eq <16 x i8> %v, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
-  %bits = bitcast <16 x i1> %eq to i16
-  %zero = icmp eq i16 %bits, 0
+  %v = load <32 x i8>, ptr %p, align 1
+  %eq = icmp eq <32 x i8> %v, <i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10, i8 10>
+  %bits = bitcast <32 x i1> %eq to i32
+  %zero = icmp eq i32 %bits, 0
   br i1 %zero, label %more, label %hit
 more:
-  %next = add i64 %i, 16
+  %next = add i64 %i, 32
   br label %loop
 hit:
-  %idx16 = call i16 @llvm.cttz.i16(i16 %bits, i1 true)
-  %idx = zext i16 %idx16 to i64
+  %idx32 = call i32 @llvm.cttz.i32(i32 %bits, i1 true)
+  %idx = zext i32 %idx32 to i64
   %at = add i64 %i, %idx
   %over = icmp ugt i64 %at, %size
   %r = select i1 %over, i64 %size, i64 %at
