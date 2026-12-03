@@ -116,7 +116,7 @@
 declare i64 @mmap(i64, i64, i32, i32, i32, i64)
 declare i32 @munmap(i64, i64)
 declare i64 @write(i32, ptr, i64)
-declare void @j_exit(i32) noreturn
+declare void @_exit(i32) noreturn
 declare double @llvm.trunc.f64(double)
 declare double @llvm.fabs.f64(double)
 declare ptr @j_split(ptr, ptr)
@@ -152,7 +152,7 @@ allocate:
   ret ptr %cursor
 failure:
   %ignored = call i64 @write(i32 2, ptr @error_memory, i64 20)
-  call void @j_exit(i32 2)
+  call void @_exit(i32 2)
   unreachable
 }
 
@@ -211,7 +211,7 @@ map:
   br i1 %bad, label %mapfailure, label %mapped
 mapfailure:
   %mapignored = call i64 @write(i32 2, ptr @error_memory, i64 20)
-  call void @j_exit(i32 2)
+  call void @_exit(i32 2)
   unreachable
 mapped:
   %mappedbase = inttoptr i64 %address to ptr
@@ -360,7 +360,7 @@ invalid:
   ret void
 fatal:
   %written = call i64 @write(i32 2, ptr @error_memory, i64 20)
-  call void @j_exit(i32 2)
+  call void @_exit(i32 2)
   unreachable
 }
 
@@ -2698,323 +2698,6 @@ bail:
   ret ptr null
 }
 
-; Extraction: the text of a projected value, for parsing elsewhere. Writes
-; to %out ({ ptr base, i64 length }), which the caller has made room in, the
-; compact JSON of the value at or after %start in mapped input as far as
-; %plan observes it: planned members keep their raw text in document order,
-; skipped values become null, and unplanned members are left out. Parsing
-; the result gives the value json_project_value would build. Returns the
-; position after the value, or -1 when the projected parser must decide.
-@xo_null = private constant [4 x i8] c"null"
-
-define internal void @xo_bytes(ptr %out, ptr %src, i64 %n) alwaysinline {
-entry:
-  %lenp = getelementptr { ptr, i64 }, ptr %out, i32 0, i32 1
-  %len = load i64, ptr %lenp
-  %base = load ptr, ptr %out
-  %dst = getelementptr i8, ptr %base, i64 %len
-  call void @j_copy(ptr %dst, ptr %src, i64 %n)
-  %nl = add i64 %len, %n
-  store i64 %nl, ptr %lenp
-  ret void
-}
-
-define internal void @xo_byte(ptr %out, i8 %b) alwaysinline {
-entry:
-  %lenp = getelementptr { ptr, i64 }, ptr %out, i32 0, i32 1
-  %len = load i64, ptr %lenp
-  %base = load ptr, ptr %out
-  %dst = getelementptr i8, ptr %base, i64 %len
-  store i8 %b, ptr %dst
-  %nl = add i64 %len, 1
-  store i64 %nl, ptr %lenp
-  ret void
-}
-
-define i64 @j_extract(ptr %data, i64 %length, i64 %start, ptr %plan, ptr %out) {
-entry:
-  %e = call i64 @json_extract_value(ptr %data, i64 %length, i64 %start, ptr %plan, i32 0, ptr %out)
-  ret i64 %e
-}
-
-define internal i64 @json_extract_value(ptr %data, i64 %length, i64 %start, ptr %plan, i32 %depth, ptr %out) {
-entry:
-  %pos = call i64 @json_space_padded(ptr %data, i64 %start)
-  %p = getelementptr i8, ptr %data, i64 %pos
-  %c = load i8, ptr %p
-  %kind = load i32, ptr %plan
-  %deeper = add i32 %depth, 1
-  %roomy = icmp ult i32 %deeper, 9000
-  %isobject = icmp eq i8 %c, 123
-  %isarray = icmp eq i8 %c, 91
-  %objgo = and i1 %isobject, %roomy
-  %arrgo = and i1 %isarray, %roomy
-  switch i32 %kind, label %raw [ i32 0, label %skip i32 5, label %skip i32 2, label %mapcheck i32 3, label %shallowcheck i32 4, label %eachcheck ]
-skip:
-  %after = call i64 @json_skip(ptr %data, i64 %length, i64 %pos, i32 %depth)
-  %skipbad = icmp slt i64 %after, 0
-  br i1 %skipbad, label %bad, label %skipped
-skipped:
-  call void @xo_bytes(ptr %out, ptr @xo_null, i64 4)
-  ret i64 %after
-mapcheck:
-  br i1 %objgo, label %object, label %raw
-object:
-  %ov = call i64 @json_extract_object(ptr %data, i64 %length, i64 %pos, ptr %plan, i32 %deeper, ptr %out)
-  ret i64 %ov
-shallowcheck:
-  br i1 %objgo, label %object, label %shallowarray
-shallowarray:
-  br i1 %arrgo, label %placeholders, label %raw
-placeholders:
-  %pv = call i64 @json_extract_array(ptr %data, i64 %length, i64 %pos, ptr @plan_placeholder, i32 %deeper, ptr %out)
-  ret i64 %pv
-eachcheck:
-  br i1 %arrgo, label %each, label %raw
-each:
-  %elementp = getelementptr %PD, ptr %plan, i32 0, i32 2
-  %element = load ptr, ptr %elementp
-  %ev = call i64 @json_extract_array(ptr %data, i64 %length, i64 %pos, ptr %element, i32 %deeper, ptr %out)
-  ret i64 %ev
-raw:
-  %re = call i64 @json_skip(ptr %data, i64 %length, i64 %pos, i32 %depth)
-  %rebad = icmp slt i64 %re, 0
-  br i1 %rebad, label %bad, label %copy
-copy:
-  %rn = sub i64 %re, %pos
-  call void @xo_bytes(ptr %out, ptr %p, i64 %rn)
-  ret i64 %re
-bad:
-  ret i64 -1
-}
-
-define internal i64 @json_extract_array(ptr %data, i64 %length, i64 %start, ptr %element, i32 %depth, ptr %out) {
-entry:
-  call void @xo_byte(ptr %out, i8 91)
-  %first = add i64 %start, 1
-  %i0 = call i64 @json_space_padded(ptr %data, i64 %first)
-  %p0 = getelementptr i8, ptr %data, i64 %i0
-  %c0 = load i8, ptr %p0
-  %empty = icmp eq i8 %c0, 93
-  br i1 %empty, label %emptydone, label %item
-emptydone:
-  call void @xo_byte(ptr %out, i8 93)
-  %e1 = add i64 %i0, 1
-  ret i64 %e1
-item:
-  %ii = phi i64 [ %i0, %entry ], [ %afterc, %comma ]
-  %e = call i64 @json_extract_value(ptr %data, i64 %length, i64 %ii, ptr %element, i32 %depth, ptr %out)
-  %ebad = icmp slt i64 %e, 0
-  br i1 %ebad, label %bad, label %sep
-sep:
-  %si = call i64 @json_space_padded(ptr %data, i64 %e)
-  %sp = getelementptr i8, ptr %data, i64 %si
-  %sc = load i8, ptr %sp
-  switch i8 %sc, label %bad [ i8 44, label %comma i8 93, label %close ]
-comma:
-  call void @xo_byte(ptr %out, i8 44)
-  %afterc = add i64 %si, 1
-  br label %item
-close:
-  call void @xo_byte(ptr %out, i8 93)
-  %end = add i64 %si, 1
-  ret i64 %end
-bad:
-  ret i64 -1
-}
-
-; An object whose '{' is at %start, nested %depth deep; mirrors
-; json_project_object.
-define internal i64 @json_extract_object(ptr %data, i64 %length, i64 %start, ptr %plan, i32 %depth, ptr %out) {
-entry:
-  call void @xo_byte(ptr %out, i8 123)
-  %first = add i64 %start, 1
-  %i0 = call i64 @json_space_padded(ptr %data, i64 %first)
-  %p0 = getelementptr i8, ptr %data, i64 %i0
-  %c0 = load i8, ptr %p0
-  %empty = icmp eq i8 %c0, 125
-  %plankind0 = load i32, ptr %plan
-  %mapplan = icmp eq i32 %plankind0, 2
-  %shallowobject = icmp eq i32 %plankind0, 3
-  %maskp = getelementptr %PD, ptr %plan, i32 0, i32 3
-  %mask = load i64, ptr %maskp
-  br i1 %empty, label %emptydone, label %member
-emptydone:
-  call void @xo_byte(ptr %out, i8 125)
-  %e1 = add i64 %i0, 1
-  ret i64 %e1
-member:
-  %mi = phi i64 [ %i0, %entry ], [ %nextmember, %comma ]
-  %emitted = phi i1 [ false, %entry ], [ %emittedsep, %comma ]
-  br i1 %mapplan, label %fast, label %general
-fast:
-  %fi = phi i64 [ %mi, %member ], [ %fnext, %fastcomma ]
-  %fp = getelementptr i8, ptr %data, i64 %fi
-  %fc = load i8, ptr %fp
-  %fq = icmp eq i8 %fc, 34
-  br i1 %fq, label %fastkey, label %fastgeneral
-fastkey:
-  %fks = add i64 %fi, 1
-  %fke = call i64 @json_scan_plain(ptr %data, i64 %fks)
-  %fkep = getelementptr i8, ptr %data, i64 %fke
-  %fkec = load i8, ptr %fkep
-  %fkq = icmp eq i8 %fkec, 34
-  %fcp = getelementptr i8, ptr %fkep, i64 1
-  %fcc = load i8, ptr %fcp
-  %fcolon = icmp eq i8 %fcc, 58
-  %fshape = and i1 %fkq, %fcolon
-  %fklen = sub i64 %fke, %fks
-  %fbit = and i64 %fklen, 63
-  %fshift = lshr i64 %mask, %fbit
-  %fplannable = trunc i64 %fshift to i1
-  %fskippable = xor i1 %fplannable, true
-  %fgo = and i1 %fshape, %fskippable
-  br i1 %fgo, label %fastvalue, label %fastgeneral
-fastvalue:
-  %fv = add i64 %fke, 2
-  %fvp = getelementptr i8, ptr %fkep, i64 2
-  %fvc = load i8, ptr %fvp
-  switch i8 %fvc, label %fastvnumcheck [ i8 34, label %fastvstring i8 116, label %fastvliteral i8 102, label %fastvliteral i8 110, label %fastvliteral ]
-fastvstring:
-  %fvs = add i64 %fv, 1
-  %fve = call i64 @json_scan_plain(ptr %data, i64 %fvs)
-  %fvep = getelementptr i8, ptr %data, i64 %fve
-  %fvec = load i8, ptr %fvep
-  %fvq = icmp eq i8 %fvec, 34
-  %fvend = add i64 %fve, 1
-  br i1 %fvq, label %fastafter, label %fastgeneral
-fastvnumcheck:
-  %fvd = sub i8 %fvc, 48
-  %fvdigit = icmp ult i8 %fvd, 10
-  %fvminus = icmp eq i8 %fvc, 45
-  %fvnumeric = or i1 %fvdigit, %fvminus
-  br i1 %fvnumeric, label %fastvnumber, label %fastgeneral
-fastvnumber:
-  %fvn = call i64 @json_skip_number(ptr %data, i64 %length, i64 %fv)
-  %fvnbad = icmp slt i64 %fvn, 0
-  br i1 %fvnbad, label %bad, label %fastafter
-fastvliteral:
-  %fvl = call i64 @json_skip_literal(ptr %data, i64 %length, i64 %fv, i8 %fvc)
-  %fvlbad = icmp slt i64 %fvl, 0
-  br i1 %fvlbad, label %bad, label %fastafter
-fastafter:
-  %fa = phi i64 [ %fvend, %fastvstring ], [ %fvn, %fastvnumber ], [ %fvl, %fastvliteral ]
-  %fap = getelementptr i8, ptr %data, i64 %fa
-  %fac = load i8, ptr %fap
-  %facomma = icmp eq i8 %fac, 44
-  br i1 %facomma, label %fastcomma, label %fastseparator
-fastcomma:
-  %fnext = add i64 %fa, 1
-  %fnp = getelementptr i8, ptr %fap, i64 1
-  %fnc = load i8, ptr %fnp
-  %fnq = icmp eq i8 %fnc, 34
-  br i1 %fnq, label %fast, label %fastseparator
-fastseparator:
-  br label %separator
-fastgeneral:
-  br label %general
-general:
-  %gi = phi i64 [ %mi, %member ], [ %fi, %fastgeneral ]
-  %mp = getelementptr i8, ptr %data, i64 %gi
-  %mc = load i8, ptr %mp
-  %quote = icmp eq i8 %mc, 34
-  br i1 %quote, label %key, label %bad
-key:
-  %ks = add i64 %gi, 1
-  %ke = call i64 @json_skip_plain_key(ptr %data, i64 %length, i64 %ks)
-  %keybad = icmp slt i64 %ke, 0
-  br i1 %keybad, label %bad, label %colon
-colon:
-  %afterkey = add i64 %ke, 1
-  %ci = call i64 @json_space_padded(ptr %data, i64 %afterkey)
-  %cp = getelementptr i8, ptr %data, i64 %ci
-  %cc = load i8, ptr %cp
-  %iscolon = icmp eq i8 %cc, 58
-  br i1 %iscolon, label %value, label %bad
-value:
-  %vstart0 = add i64 %ci, 1
-  %vi = call i64 @json_space_padded(ptr %data, i64 %vstart0)
-  %kp = getelementptr i8, ptr %data, i64 %ks
-  %klen = sub i64 %ke, %ks
-  br i1 %shallowobject, label %placeholdermember, label %memberlookup
-placeholdermember:
-  br label %childkind
-memberlookup:
-  %foundentry = call ptr @json_plan_member(ptr %plan, ptr %kp, i64 %klen)
-  %unplanned = icmp eq ptr %foundentry, null
-  br i1 %unplanned, label %skipvalue, label %plannedmember
-plannedmember:
-  %foundchildp = getelementptr %PE, ptr %foundentry, i32 0, i32 2
-  %found = load ptr, ptr %foundchildp
-  br label %childkind
-childkind:
-  %child = phi ptr [ @plan_placeholder, %placeholdermember ], [ %found, %plannedmember ]
-  %ckind = load i32, ptr %child
-  %cnone = icmp eq i32 %ckind, 0
-  br i1 %cnone, label %skipvalue, label %emitmember
-emitmember:
-  br i1 %emitted, label %emitcomma, label %emitkey
-emitcomma:
-  call void @xo_byte(ptr %out, i8 44)
-  br label %emitkey
-emitkey:
-  %keytext = add i64 %ke, 1
-  %keyn = sub i64 %keytext, %gi
-  call void @xo_bytes(ptr %out, ptr %mp, i64 %keyn)
-  call void @xo_byte(ptr %out, i8 58)
-  %ve = call i64 @json_extract_value(ptr %data, i64 %length, i64 %vi, ptr %child, i32 %depth, ptr %out)
-  %vebad = icmp slt i64 %ve, 0
-  br i1 %vebad, label %bad, label %extracted
-extracted:
-  br label %separator
-skipvalue:
-  %svp = getelementptr i8, ptr %data, i64 %vi
-  %svc = load i8, ptr %svp
-  %svstring = icmp eq i8 %svc, 34
-  br i1 %svstring, label %skipstring, label %skipgeneral
-skipstring:
-  %svs = add i64 %vi, 1
-  %skippedstring = call i64 @json_skip_string(ptr %data, i64 %length, i64 %svs)
-  br label %skipcheck
-skipgeneral:
-  %svdigit0 = sub i8 %svc, 48
-  %svdigit = icmp ult i8 %svdigit0, 10
-  %svminus = icmp eq i8 %svc, 45
-  %svnumeric = or i1 %svdigit, %svminus
-  br i1 %svnumeric, label %skipnumber, label %skipliteral
-skipnumber:
-  %skippednumber = call i64 @json_skip_number(ptr %data, i64 %length, i64 %vi)
-  br label %skipcheck
-skipliteral:
-  %skippedliteral = call i64 @json_skip_literal(ptr %data, i64 %length, i64 %vi, i8 %svc)
-  %literalknown = icmp sge i64 %skippedliteral, -1
-  br i1 %literalknown, label %skipcheck, label %skipcontainer
-skipcontainer:
-  %skippedgeneral = call i64 @json_skip(ptr %data, i64 %length, i64 %vi, i32 %depth)
-  br label %skipcheck
-skipcheck:
-  %skipped = phi i64 [ %skippedstring, %skipstring ], [ %skippednumber, %skipnumber ], [ %skippedliteral, %skipliteral ], [ %skippedgeneral, %skipcontainer ]
-  %skipbad = icmp slt i64 %skipped, 0
-  br i1 %skipbad, label %bad, label %separator
-separator:
-  %si0 = phi i64 [ %skipped, %skipcheck ], [ %ve, %extracted ], [ %fa, %fastseparator ]
-  %emittedsep = phi i1 [ %emitted, %skipcheck ], [ true, %extracted ], [ %emitted, %fastseparator ]
-  %si = call i64 @json_space_padded(ptr %data, i64 %si0)
-  %sp = getelementptr i8, ptr %data, i64 %si
-  %sc = load i8, ptr %sp
-  switch i8 %sc, label %bad [ i8 44, label %comma i8 125, label %close ]
-comma:
-  %afterc = add i64 %si, 1
-  %nextmember = call i64 @json_space_padded(ptr %data, i64 %afterc)
-  br label %member
-close:
-  call void @xo_byte(ptr %out, i8 125)
-  %end = add i64 %si, 1
-  ret i64 %end
-bad:
-  ret i64 -1
-}
-
 ; Closing-quote index of a key without escapes or control characters, or -1.
 define internal i64 @json_skip_plain_key(ptr %data, i64 %length, i64 %start) {
 entry:
@@ -3642,7 +3325,7 @@ entry:
   br i1 %bad, label %failure, label %mapped
 failure:
   %ignored = call i64 @write(i32 2, ptr @error_memory, i64 20)
-  call void @j_exit(i32 2)
+  call void @_exit(i32 2)
   unreachable
 mapped:
   %newdata = inttoptr i64 %address to ptr
