@@ -86,6 +86,11 @@ declare i32 @close(i32)
 declare i32 @fstat(i32, ptr)
 declare i64 @mmap(i64, i64, i32, i32, i32, i64)
 declare i32 @munmap(i64, i64)
+declare void @j_pipeline_start(ptr, i64, ptr)
+declare void @j_pipeline_stop()
+declare i64 @j_pipeline_record(i64)
+@j_pipeline_text = external global ptr
+@j_pipeline_length = external global i64
 declare i32 @madvise(i64, i64, i32)
 
 define internal i64 @in_len(ptr %value) {
@@ -218,6 +223,14 @@ install:
   store i64 %size, ptr %endp
   %eofp = getelementptr %Input, ptr %reader, i32 0, i32 13
   store i1 true, ptr %eofp
+  %plan = load ptr, ptr @in_plan
+  %format = load ptr, ptr @in_format
+  %planned = icmp ne ptr %plan, null
+  %unformatted = icmp eq ptr %format, null
+  %pipelined = and i1 %planned, %unformatted
+  br i1 %pipelined, label %pipeline, label %done
+pipeline:
+  call void @j_pipeline_start(ptr %base, i64 %size, ptr %plan)
   br label %done
 done:
   ret void
@@ -230,6 +243,7 @@ entry:
   %mapped = icmp ne i64 %size, 0
   br i1 %mapped, label %release, label %done
 release:
+  call void @j_pipeline_stop()
   %bufferp = getelementptr %Input, ptr %reader, i32 0, i32 5
   %savedp = getelementptr %Input, ptr %reader, i32 0, i32 25
   %base = load ptr, ptr %bufferp
@@ -1439,7 +1453,27 @@ mdformatfail:
 mdplancheck:
   %mdplan = load ptr, ptr @in_plan
   %mdplanned = icmp ne ptr %mdplan, null
-  br i1 %mdplanned, label %mdproject, label %mdfull
+  br i1 %mdplanned, label %mdpipe, label %mdfull
+mdpipe:
+  %mdpend = call i64 @j_pipeline_record(i64 %mdpos)
+  %mdpfound = icmp sge i64 %mdpend, 0
+  br i1 %mdpfound, label %mdpparse, label %mdproject
+mdpparse:
+  %mdptext = load ptr, ptr @j_pipeline_text
+  %mdplen = load i64, ptr @j_pipeline_length
+  store i64 0, ptr %ndoff
+  %mdqval = call ptr @j_parse(ptr %mdptext, i64 %mdplen, ptr %ndoff)
+  %mdqok = icmp ne ptr %mdqval, null
+  br i1 %mdqok, label %mdpused, label %mdpfail
+mdpused:
+  %mdcons = sub i64 %mdpend, %mdpos
+  store i64 %mdcons, ptr %ndoff
+  store i1 false, ptr @j_parse_newline
+  br label %mdgot
+mdpfail:
+  %mdqe = load ptr, ptr %ndole
+  store ptr %mdqe, ptr @j_error
+  br label %mdproject
 mdproject:
   store i64 0, ptr %ndoff
   %mdpval = call ptr @j_parse_project(ptr %mdslice, i64 %mdlen, ptr %ndoff, ptr %mdplan)
@@ -1454,7 +1488,7 @@ mdfull:
   %mdfval = call ptr @j_parse(ptr %mdslice, i64 %mdlen, ptr %ndoff)
   br label %mdgot
 mdgot:
-  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ], [ @j_input_formatted, %mdformatted ]
+  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ], [ @j_input_formatted, %mdformatted ], [ %mdqval, %mdpused ]
   %mdok = icmp ne ptr %mdval, null
   br i1 %mdok, label %mdused, label %ndrestore
 mdused:
