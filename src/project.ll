@@ -590,6 +590,13 @@ finish:
 
 ; The projection plan for a program, or null when every input must be parsed
 ; in full. %flags are the CLI input flags.
+; Whether the program text mentions %word (a NUL-terminated name) as a word.
+define i1 @j_program_mentions(ptr %source, i64 %length, ptr %word) {
+entry:
+  %r = call i1 @pj_has_word(ptr %source, i64 %length, ptr %word)
+  ret i1 %r
+}
+
 define ptr @j_project_plan(ptr %ast, ptr %source, i64 %length, i32 %flags) {
 entry:
   %modes = and i32 %flags, 17925
