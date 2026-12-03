@@ -15,6 +15,8 @@
 ; Returned instead of a value when the reader has already written the next
 ; input, formatted, into the buffer given to j_input_format.
 @j_input_formatted = global %IV zeroinitializer
+; Stands for the output of a chunk a worker has read (see pipeline.ll).
+@j_input_chunk = global %IV zeroinitializer
 @j_parse_newline = external global i1
 @in_scratch_cap = internal global i64 0
 @mtrt_errno_EINTR = external constant i32
@@ -86,6 +88,15 @@ declare i32 @close(i32)
 declare i32 @fstat(i32, ptr)
 declare i64 @mmap(i64, i64, i32, i32, i32, i64)
 declare i32 @munmap(i64, i64)
+declare void @j_pipeline_start(ptr, i64)
+declare void @j_pipeline_stop()
+declare i64 @j_pipeline_chunk(i64, i64, ptr, ptr, ptr)
+declare i1 @j_pipeline_is_worker()
+declare void @j_pipeline_worker_next(ptr, ptr)
+declare void @j_pipeline_worker_fail()
+declare i1 @j_pipeline_worker_failed()
+@j_pipeline_lines = external global i64
+@j_pipeline_column = external global i64
 declare i32 @madvise(i64, i64, i32)
 
 define internal i64 @in_len(ptr %value) {
@@ -218,6 +229,7 @@ install:
   store i64 %size, ptr %endp
   %eofp = getelementptr %Input, ptr %reader, i32 0, i32 13
   store i1 true, ptr %eofp
+  call void @j_pipeline_start(ptr %base, i64 %size)
   br label %done
 done:
   ret void
@@ -230,6 +242,7 @@ entry:
   %mapped = icmp ne i64 %size, 0
   br i1 %mapped, label %release, label %done
 release:
+  call void @j_pipeline_stop()
   %bufferp = getelementptr %Input, ptr %reader, i32 0, i32 5
   %savedp = getelementptr %Input, ptr %reader, i32 0, i32 25
   %base = load ptr, ptr %bufferp
@@ -1295,7 +1308,15 @@ endcheck:
   br i1 %eof, label %endfile, label %spacecheck
 endfile:
   %incomplete = icmp ne i64 %depth, 0
-  br i1 %incomplete, label %unfinished, label %nextfile
+  br i1 %incomplete, label %unfinished, label %chunkend
+chunkend:
+  %ceworker = call i1 @j_pipeline_is_worker()
+  br i1 %ceworker, label %cenext, label %nextfile
+cenext:
+  %ceposp = getelementptr %Input, ptr %reader, i32 0, i32 6
+  %ceendp = getelementptr %Input, ptr %reader, i32 0, i32 7
+  call void @j_pipeline_worker_next(ptr %ceposp, ptr %ceendp)
+  br label %loop
 unfinished:
   call void @in_error_here(ptr %reader, ptr @in_unfinished, i1 true)
   br label %problem
@@ -1398,7 +1419,49 @@ mdcheck:
   %mdsizep = getelementptr %Input, ptr %reader, i32 0, i32 26
   %mdsize = load i64, ptr %mdsizep
   %mdmapped = icmp ne i64 %mdsize, 0
-  br i1 %mdmapped, label %mdparse, label %ndline
+  br i1 %mdmapped, label %mdchunkcheck, label %ndline
+; Parallel reading (see pipeline.ll): a worker that has given its chunk up
+; skips to the chunk end; the reading process takes a chunk a worker has
+; read whole.
+mdchunkcheck:
+  %mcposp = getelementptr %Input, ptr %reader, i32 0, i32 6
+  %mcendp = getelementptr %Input, ptr %reader, i32 0, i32 7
+  %mcpos = load i64, ptr %mcposp
+  %mcworker = call i1 @j_pipeline_is_worker()
+  br i1 %mcworker, label %mcworkercheck, label %mcreader
+mcworkercheck:
+  %mcfailed = call i1 @j_pipeline_worker_failed()
+  br i1 %mcfailed, label %mcabandon, label %mdparse
+mcabandon:
+  %mcend = load i64, ptr %mcendp
+  store i64 %mcend, ptr %mcposp
+  br label %loop
+mcreader:
+  %mcrlinep = getelementptr %Input, ptr %reader, i32 0, i32 8
+  %mcrline = load i64, ptr %mcrlinep
+  %mcbomp = getelementptr %Input, ptr %reader, i32 0, i32 19
+  %mcchunk = call i64 @j_pipeline_chunk(i64 %mcpos, i64 %mcrline, ptr %mcposp, ptr %mcendp, ptr %mcbomp)
+  %mctaken = icmp sge i64 %mcchunk, 0
+  br i1 %mctaken, label %mctake, label %mcnew
+mcnew:
+  %mcisworker = icmp eq i64 %mcchunk, -2
+  br i1 %mcisworker, label %loop, label %mdparse
+mctake:
+  store i64 %mcchunk, ptr %mcposp
+  %mclines = load i64, ptr @j_pipeline_lines
+  %mclinep = getelementptr %Input, ptr %reader, i32 0, i32 8
+  %mccolp = getelementptr %Input, ptr %reader, i32 0, i32 9
+  %mcline = load i64, ptr %mclinep
+  %mcnewline = add i64 %mcline, %mclines
+  store i64 %mcnewline, ptr %mclinep
+  %mchaslines = icmp ne i64 %mclines, 0
+  %mctailcol = load i64, ptr @j_pipeline_column
+  %mcoldcol = load i64, ptr %mccolp
+  %mcspan = sub i64 %mcchunk, %mcpos
+  %mcplaincol = add i64 %mcoldcol, %mcspan
+  %mcnewcol = select i1 %mchaslines, i64 %mctailcol, i64 %mcplaincol
+  store i64 %mcnewcol, ptr %mccolp
+  br label %nddone
 mdparse:
   %mdposp = getelementptr %Input, ptr %reader, i32 0, i32 6
   %mdendp = getelementptr %Input, ptr %reader, i32 0, i32 7
@@ -1579,7 +1642,7 @@ ndall:
   store i64 0, ptr %ndcolp3
   br label %nddone
 nddone:
-  %ndresult = phi ptr [ %ndval, %ndthrough ], [ %ndval, %ndall ], [ %mdval, %mdfinish ]
+  %ndresult = phi ptr [ %ndval, %ndthrough ], [ %ndval, %ndall ], [ %mdval, %mdfinish ], [ @j_input_chunk, %mctake ]
   br label %returned
 ndrestore:
   %ndle1 = load ptr, ptr %ndole
@@ -1592,7 +1655,15 @@ ndrestore:
   store i1 %ndlef1, ptr @j_parse_error_eof
   %ndlep1 = load ptr, ptr %ndolep
   store ptr %ndlep1, ptr @j_parse_error_path
-  br label %value
+  %ndworker = call i1 @j_pipeline_is_worker()
+  br i1 %ndworker, label %ndgiveup, label %value
+ndgiveup:
+  call void @j_pipeline_worker_fail()
+  %ndgposp = getelementptr %Input, ptr %reader, i32 0, i32 6
+  %ndgendp = getelementptr %Input, ptr %reader, i32 0, i32 7
+  %ndgend = load i64, ptr %ndgendp
+  store i64 %ndgend, ptr %ndgposp
+  br label %loop
 state:
   %fi = sub i64 %depth, 1
   %frame = call ptr @in_frame(ptr %reader, i64 %fi)

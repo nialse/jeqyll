@@ -2,6 +2,9 @@
 """Compare jeqy with sjq (one thread) on sjq's published benchmark workloads.
 
 Usage: bench/sjq_bench.py DATA_DIR [--jeqy PATH] [--sjq PATH] [--runs N] [--only 1,3]
+                          [--sjq-threads N]
+
+--sjq-threads sets SJQ_THREADS for sjq (default 1; 0 takes every CPU).
 
 DATA_DIR holds tweets.ndjson and timeline.json from sjq's bench/make_data.py.
 Each workload runs with stdout to a file; outputs are compared byte for byte.
@@ -56,10 +59,11 @@ def main():
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--only", default="")
     ap.add_argument("--tmp", default=os.environ.get("TMPDIR", "/tmp"))
+    ap.add_argument("--sjq-threads", default="1")
     args = ap.parse_args()
     only = {int(x) for x in args.only.split(",") if x}
-    env_note = "SJQ_THREADS=1"
-    os.environ["SJQ_THREADS"] = "1"
+    env_note = f"SJQ_THREADS={args.sjq_threads}"
+    os.environ["SJQ_THREADS"] = args.sjq_threads
     ratios = []
     print(f"{'#':>2} {'workload':16} {'sjq s':>8} {'jeqy s':>8} {'jeqy/sjq':>9}  match   ({env_note})")
     for i, (label, file, filt) in enumerate(WORKLOADS, 1):
