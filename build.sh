@@ -2,6 +2,9 @@
 set -eu
 cd "$(dirname "$0")"
 output=${1:-build}
+# The x86-64 CPU to generate code for (llc -mcpu), for example x86-64 for any
+# x86-64 processor, x86-64-v3 (AVX2) or x86-64-v4 (AVX-512).
+cpu=${JEQY_CPU:-x86-64}
 project_dir=$(pwd -P)
 case "$output" in
     ""|/|.|..|/home|/Users|"$project_dir") echo 'Choose a dedicated output directory' >&2; exit 2 ;;
@@ -22,8 +25,8 @@ for source in src/*.ll; do
     set -- "$@" "$output/$name.bc"
 done
 llvm-link "$@" "$output/libmuffintop.bc" "$output/host.bc" "$output/host_common.bc" "$output/start.bc" -o "$output/linked.bc"
-opt -passes='default<O2>,verify' "$output/linked.bc" -o "$output/jeqy.bc"
-llc -O3 -filetype=obj -relocation-model=static "$output/jeqy.bc" -o "$output/jeqy.o"
+opt -mcpu="$cpu" -passes='default<O2>,verify' "$output/linked.bc" -o "$output/jeqy.bc"
+llc -O3 -mcpu="$cpu" -filetype=obj -relocation-model=static "$output/jeqy.bc" -o "$output/jeqy.o"
 ld -static -e _start "$output/jeqy.o" -o "$output/jeqy"
 nm -u "$output/jeqy" > "$output/undefined-symbols.txt"
 test ! -s "$output/undefined-symbols.txt"

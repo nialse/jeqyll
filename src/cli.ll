@@ -156,6 +156,14 @@ declare ptr @j_gc_value(ptr)
 declare ptr @j_input_new(ptr, i32)
 declare void @j_input_project(ptr)
 declare void @j_input_format(ptr, i32)
+declare i1 @j_program_mentions(ptr, i64, ptr)
+declare void @j_pipeline_enable()
+declare i1 @j_pipeline_is_worker()
+declare void @j_pipeline_worker_write(ptr, i64)
+declare void @j_pipeline_worker_fail()
+@j_input_chunk = external global %V
+@j_pipeline_text = external global ptr
+@j_pipeline_length = external global i64
 declare ptr @j_alloc_permanent(i64)
 declare i1 @j_program_identity(ptr)
 @j_input_formatted = external global %V
@@ -211,11 +219,18 @@ define internal ptr @cli_data(ptr %v) {
 
 define internal void @cli_flush() {
 entry:
+  %worker = call i1 @j_pipeline_is_worker()
+  br i1 %worker, label %workerdrop, label %flush
+; A parallel-reading worker (see pipeline.ll) never writes standard output.
+workerdrop:
+  store i64 0, ptr @cli_out_len
+  ret void
+flush:
   %len = load i64, ptr @cli_out_len
   %empty = icmp eq i64 %len, 0
   br i1 %empty, label %end, label %loop
 loop:
-  %pos = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %pos = phi i64 [ 0, %flush ], [ %next, %advance ]
   %done = icmp uge i64 %pos, %len
   br i1 %done, label %reset, label %body
 body:
@@ -249,6 +264,19 @@ end:
 define internal void @cli_write(i32 %fd, ptr %p, i64 %n) {
 entry:
   %isout = icmp eq i32 %fd, 1
+  %worker = call i1 @j_pipeline_is_worker()
+  br i1 %worker, label %workerwrite, label %route
+; In a parallel-reading worker, standard output goes to the chunk's buffer,
+; and anything else gives the chunk up to the reading process.
+workerwrite:
+  br i1 %isout, label %workerout, label %workerfail
+workerout:
+  call void @j_pipeline_worker_write(ptr %p, i64 %n)
+  ret void
+workerfail:
+  call void @j_pipeline_worker_fail()
+  ret void
+route:
   br i1 %isout, label %outcheck, label %ordered
 outcheck:
   %bufbits = load i32, ptr @cli_flags
@@ -1565,6 +1593,21 @@ setinputs:
   %fmtinput = xor i1 %nullinput, true
   %fmt1 = and i1 %identityprogram, %fmtplain
   %fmtok = and i1 %fmt1, %fmtinput
+  ; Parallel reading needs every input read on its own, as projection and
+  ; identity formatting do, and no output status from the last input.
+  %parplanned = icmp ne ptr %plan, null
+  %parcandidate = or i1 %parplanned, %fmtok
+  %parexit = and i32 %flags, 64
+  %parnoexit = icmp eq i32 %parexit, 0
+  %parline = call i1 @j_program_mentions(ptr %source, i64 %sourcelen, ptr @c_line)
+  %parnoline = xor i1 %parline, true
+  %par1 = and i1 %parcandidate, %parnoexit
+  %parallel = and i1 %par1, %parnoline
+  br i1 %parallel, label %parallelon, label %parallelchecked
+parallelon:
+  call void @j_pipeline_enable()
+  br label %parallelchecked
+parallelchecked:
   br i1 %fmtok, label %formatsetup, label %formatdone
 formatsetup:
   %fmtbuf = call ptr @j_alloc_permanent(i64 24)
@@ -1585,7 +1628,15 @@ runloop:
   %halted = load i1, ptr @cli_halted
   %outputfailed = load i1, ptr @cli_write_failed
   %stop = or i1 %halted, %outputfailed
-  br i1 %stop, label %finish, label %runnext
+  br i1 %stop, label %stopcheck, label %runnext
+; A worker that meets halt gives its chunk up and goes on to the next.
+stopcheck:
+  %stopworker = call i1 @j_pipeline_is_worker()
+  br i1 %stopworker, label %workerhalt, label %finish
+workerhalt:
+  call void @j_pipeline_worker_fail()
+  store i1 false, ptr @cli_halted
+  br label %runnext
 runnext:
   %before_pressure = load i64, ptr @j_gc_pressure
   %in = call ptr @cli_take_next(i1 false)
@@ -1614,7 +1665,15 @@ evaluate:
   %inputval = phi ptr [ %nullval, %nullvalue ], [ %in, %runnext ]
   store i32 0, ptr @cli_exit_code
   %preformatted = icmp eq ptr %inputval, @j_input_formatted
-  br i1 %preformatted, label %emitformatted, label %evaluatenormal
+  br i1 %preformatted, label %emitformatted, label %chunkcheck
+chunkcheck:
+  %chunked = icmp eq ptr %inputval, @j_input_chunk
+  br i1 %chunked, label %emitchunk, label %evaluatenormal
+emitchunk:
+  %chunktext = load ptr, ptr @j_pipeline_text
+  %chunklen = load i64, ptr @j_pipeline_length
+  call void @cli_write(i32 1, ptr %chunktext, i64 %chunklen)
+  br label %continue
 emitformatted:
   call void @cli_emit_formatted()
   br label %continue
