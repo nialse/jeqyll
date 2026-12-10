@@ -97,6 +97,8 @@
 @c_mono = private constant [20 x i8] c"--monochrome-output\00"
 @c_color = private constant [15 x i8] c"--color-output\00"
 @c_NO_COLOR = private constant [9 x i8] c"NO_COLOR\00"
+@c_pipeline_profile = private constant [22 x i8] c"JEQY_PIPELINE_PROFILE\00"
+@c_pipeline_workers = private constant [22 x i8] c"JEQY_PIPELINE_WORKERS\00"
 @c_disasm = private constant [20 x i8] c"--debug-dump-disasm\00"
 @c_env = private constant [4 x i8] c"env\00"
 @c_input = private constant [6 x i8] c"input\00"
@@ -158,6 +160,8 @@ declare void @j_input_project(ptr)
 declare void @j_input_format(ptr, i32)
 declare i1 @j_program_mentions(ptr, i64, ptr)
 declare void @j_pipeline_enable()
+declare void @j_pipeline_configure(i1, i32)
+declare void @j_pipeline_set_eligible(i1)
 declare i1 @j_pipeline_is_worker()
 declare void @j_pipeline_worker_write(ptr, i64)
 declare void @j_pipeline_worker_fail()
@@ -167,6 +171,12 @@ declare void @j_pipeline_worker_fail()
 declare ptr @j_alloc_permanent(i64)
 declare i1 @j_program_identity(ptr)
 @j_input_formatted = external global %V
+@j_input_docpar = external global %V
+@j_input_docpar_value = external global ptr
+declare void @j_docpar_enable(i32)
+declare void @j_docpar_set_plan(ptr)
+declare i1 @j_docpar_match_count(ptr, i64)
+declare i1 @j_docpar_match_group(ptr, i64)
 @cli_format_buf = internal global ptr null
 declare ptr @j_project_plan(ptr, ptr, i64, i32)
 declare ptr @j_input_next(ptr)
@@ -765,6 +775,80 @@ done:
   ret ptr %obj
 }
 
+; The worker count in the string value %v when it is one or two decimal
+; digits from 1 to 31, and 0 otherwise.
+define internal i32 @cli_envcount(ptr %v) {
+entry:
+  %n = call i64 @cli_len(ptr %v)
+  %present = icmp ne i64 %n, 0
+  %short = icmp ule i64 %n, 2
+  %usable = and i1 %present, %short
+  br i1 %usable, label %init, label %zero
+init:
+  %data = call ptr @cli_data(ptr %v)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %init ], [ %inext, %digit ]
+  %total = phi i64 [ 0, %init ], [ %totalnext, %digit ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %byte, label %finish
+byte:
+  %p = getelementptr i8, ptr %data, i64 %i
+  %c = load i8, ptr %p
+  %d = sub i8 %c, 48
+  %isdigit = icmp ule i8 %d, 9
+  br i1 %isdigit, label %digit, label %zero
+digit:
+  %dd = zext i8 %d to i64
+  %scaled = mul i64 %total, 10
+  %totalnext = add i64 %scaled, %dd
+  %inext = add i64 %i, 1
+  br label %loop
+finish:
+  %count = trunc i64 %total to i32
+  %none = icmp eq i64 %total, 0
+  %toomany = icmp ugt i64 %total, 31
+  %invalid = or i1 %none, %toomany
+  %r = select i1 %invalid, i32 0, i32 %count
+  ret i32 %r
+zero:
+  ret i32 0
+}
+
+; Opt-in parallel-reading diagnostics, from the environment: a non-empty
+; JEQY_PIPELINE_PROFILE turns them on, and JEQY_PIPELINE_WORKERS then asks
+; for a number of workers other than the host's CPU count (1: none).
+define internal void @cli_pipeline_setup(ptr %env) {
+entry:
+  %hasenv = icmp ne ptr %env, null
+  br i1 %hasenv, label %profile, label %done
+profile:
+  %profilekey = call ptr @j_cstr(ptr @c_pipeline_profile)
+  %profileval = call ptr @j_get(ptr %env, ptr %profilekey)
+  %profiletag = load i32, ptr %profileval
+  %profilestring = icmp eq i32 %profiletag, 4
+  br i1 %profilestring, label %profileset, label %done
+profileset:
+  %profilelen = call i64 @cli_len(ptr %profileval)
+  %on = icmp sgt i64 %profilelen, 0
+  br i1 %on, label %workers, label %done
+workers:
+  %workerskey = call ptr @j_cstr(ptr @c_pipeline_workers)
+  %workersval = call ptr @j_get(ptr %env, ptr %workerskey)
+  %workerstag = load i32, ptr %workersval
+  %workersstring = icmp eq i32 %workerstag, 4
+  br i1 %workersstring, label %count, label %configure
+count:
+  %counted = call i32 @cli_envcount(ptr %workersval)
+  br label %configure
+configure:
+  %asked = phi i32 [ 0, %workers ], [ %counted, %count ]
+  call void @j_pipeline_configure(i1 true, i32 %asked)
+  ret void
+done:
+  ret void
+}
+
 ; cli_emit for an input the reader has already formatted (see j_input_format):
 ; the same suffix handling, and the -e status from the value's first byte.
 define internal void @cli_emit_formatted() {
@@ -1204,6 +1288,7 @@ entry:
   store ptr %paths, ptr @j_library_paths
   %environment = call ptr @cli_env(i64 %argc, ptr %argv)
   store ptr %environment, ptr @j_environ
+  call void @cli_pipeline_setup(ptr %environment)
   %envname = call ptr @j_cstr(ptr @c_ENV_name)
   %environmentbinding = call ptr @j_bind(ptr null, ptr %envname, ptr %environment)
   store ptr %environmentbinding, ptr %envslot
@@ -1587,6 +1672,7 @@ setinputs:
   store ptr %reader, ptr @cli_reader
   %plan = call ptr @j_project_plan(ptr %ast, ptr %source, i64 %sourcelen, i32 %flags)
   call void @j_input_project(ptr %plan)
+  call void @j_docpar_set_plan(ptr %plan)
   %identityprogram = call i1 @j_program_identity(ptr %ast)
   %fmtblock = and i32 %flags, 22421
   %fmtplain = icmp eq i32 %fmtblock, 0
@@ -1608,6 +1694,42 @@ parallelon:
   call void @j_pipeline_enable()
   br label %parallelchecked
 parallelchecked:
+  call void @j_pipeline_set_eligible(i1 %parallel)
+  br label %docpargate
+; Single-document parallel shapes (docpar.ll): identity output in compact
+; form, or the two .statuses reductions, over one input file read plainly.
+docpargate:
+  %dpcompactbit = and i32 %flags, 8
+  %dpcompact = icmp ne i32 %dpcompactbit, 0
+  %dpsingle = icmp eq i64 %filecount, 1
+  %dpk2a = and i1 %identityprogram, %fmtok
+  %dpk2b = and i1 %dpk2a, %dpcompact
+  %dpk2 = and i1 %dpk2b, %dpsingle
+  br i1 %dpk2, label %dpkind2, label %dpplaincheck
+dpkind2:
+  call void @j_docpar_enable(i32 2)
+  br label %formatdonebranch
+dpplaincheck:
+  %dpplainmask = and i32 %flags, 17925
+  %dpplain = icmp eq i32 %dpplainmask, 0
+  %dpok1 = and i1 %dpplain, %fmtinput
+  %dpok = and i1 %dpok1, %dpsingle
+  br i1 %dpok, label %dpmatch1, label %dpkind0
+dpmatch1:
+  %dpis1 = call i1 @j_docpar_match_count(ptr %source, i64 %sourcelen)
+  br i1 %dpis1, label %dpkind1, label %dpmatch3
+dpkind1:
+  call void @j_docpar_enable(i32 1)
+  br label %formatdonebranch
+dpmatch3:
+  %dpis3 = call i1 @j_docpar_match_group(ptr %source, i64 %sourcelen)
+  br i1 %dpis3, label %dpkind3, label %dpkind0
+dpkind3:
+  call void @j_docpar_enable(i32 3)
+  br label %formatdonebranch
+dpkind0:
+  br label %formatdonebranch
+formatdonebranch:
   br i1 %fmtok, label %formatsetup, label %formatdone
 formatsetup:
   %fmtbuf = call ptr @j_alloc_permanent(i64 24)
@@ -1668,7 +1790,14 @@ evaluate:
   br i1 %preformatted, label %emitformatted, label %chunkcheck
 chunkcheck:
   %chunked = icmp eq ptr %inputval, @j_input_chunk
-  br i1 %chunked, label %emitchunk, label %evaluatenormal
+  br i1 %chunked, label %emitchunk, label %docparcheck
+docparcheck:
+  %isdocpar = icmp eq ptr %inputval, @j_input_docpar
+  br i1 %isdocpar, label %emitdocpar, label %evaluatenormal
+emitdocpar:
+  %dpval = load ptr, ptr @j_input_docpar_value
+  call void @cli_emit(ptr %dpval)
+  br label %continue
 emitchunk:
   %chunktext = load ptr, ptr @j_pipeline_text
   %chunklen = load i64, ptr @j_pipeline_length

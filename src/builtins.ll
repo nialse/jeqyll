@@ -63,6 +63,7 @@ declare ptr @j_at(ptr, i64)
 declare ptr @j_object()
 declare void @j_put(ptr, ptr, ptr)
 declare ptr @j_get(ptr, ptr)
+declare ptr @j_keys_sorted(ptr)
 declare ptr @j_clone(ptr)
 declare i32 @j_cmp(ptr, ptr)
 declare i1 @j_truth(ptr)
@@ -472,6 +473,120 @@ sorted:
   br label %return
 return:
   ret ptr %r
+}
+
+; The group_by fast path accepts only one string key per input value. The
+; caller falls back to the general comparator path for every other key shape.
+define internal i1 @b_group_keys_all_strings(ptr %keys, i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %valid ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %checkarray, label %yes
+checkarray:
+  %key = call ptr @j_at(ptr %keys, i64 %i)
+  %keytag = call i32 @b_tag(ptr %key)
+  %isstring = icmp eq i32 %keytag, 4
+  br i1 %isstring, label %valid, label %no
+valid:
+  %next = add i64 %i, 1
+  br label %loop
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
+; Normalize the fast-key representation when specialized grouping must fall
+; back to the generic sort path. Fast keys are stored as scalars; ordinary
+; evaluator results are already arrays of keys.
+define internal ptr @b_group_keys_wrap_fast(ptr %keys, ptr %fastflags, i64 %n) {
+entry:
+  %out = call ptr @j_array()
+  %data = call ptr @b_data(ptr %keys)
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %append ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %done
+body:
+  %slot = getelementptr ptr, ptr %data, i64 %i
+  %key = load ptr, ptr %slot
+  %flagp = getelementptr i8, ptr %fastflags, i64 %i
+  %flag = load i8, ptr %flagp
+  %fast = icmp ne i8 %flag, 0
+  br i1 %fast, label %wrap, label %keep
+wrap:
+  %array = call ptr @j_array()
+  call void @j_push(ptr %array, ptr %key)
+  br label %append
+keep:
+  br label %append
+append:
+  %item = phi ptr [ %array, %wrap ], [ %key, %keep ]
+  call void @j_push(ptr %out, ptr %item)
+  %next = add i64 %i, 1
+  br label %loop
+done:
+  ret ptr %out
+}
+
+; Hash-like grouping through an object avoids sorting every input value when
+; the number of distinct string keys is small. Keep the fallback threshold
+; bounded because j_get is linear in the object's key count.
+define internal ptr @b_group_by_strings(ptr %values, ptr %keys, i64 %n) {
+entry:
+  %groups = call ptr @j_object()
+  %null = call ptr @j_null()
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %entry ], [ %next, %advance ]
+  %distinct = phi i64 [ 0, %entry ], [ %distinctnext, %advance ]
+  %more = icmp ult i64 %i, %n
+  br i1 %more, label %body, label %keysstart
+body:
+  %key = call ptr @j_at(ptr %keys, i64 %i)
+  %value = call ptr @j_at(ptr %values, i64 %i)
+  %group = call ptr @j_get(ptr %groups, ptr %key)
+  %missing = icmp eq ptr %group, %null
+  br i1 %missing, label %newcheck, label %append
+newcheck:
+  %full = icmp uge i64 %distinct, 32
+  br i1 %full, label %fallback, label %newgroup
+newgroup:
+  %created = call ptr @j_array()
+  call void @j_push(ptr %created, ptr %value)
+  call void @j_put(ptr %groups, ptr %key, ptr %created)
+  %distinctplus = add i64 %distinct, 1
+  br label %advance
+append:
+  call void @j_push(ptr %group, ptr %value)
+  br label %advance
+advance:
+  %distinctnext = phi i64 [ %distinct, %append ], [ %distinctplus, %newgroup ]
+  %next = add i64 %i, 1
+  br label %loop
+keysstart:
+  %sortedkeys = call ptr @j_keys_sorted(ptr %groups)
+  %out = call ptr @j_array()
+  %keycount = call i64 @b_len(ptr %sortedkeys)
+  br label %outloop
+outloop:
+  %oi = phi i64 [ 0, %keysstart ], [ %onext, %outbody ]
+  %outmore = icmp ult i64 %oi, %keycount
+  br i1 %outmore, label %outbody, label %outdone
+outbody:
+  %outkey = call ptr @j_at(ptr %sortedkeys, i64 %oi)
+  %outgroup = call ptr @j_get(ptr %groups, ptr %outkey)
+  call void @j_push(ptr %out, ptr %outgroup)
+  %onext = add i64 %oi, 1
+  br label %outloop
+outdone:
+  %result = call ptr @b_one(ptr %out)
+  ret ptr %result
+fallback:
+  ret ptr null
 }
 
 define void @b_sort_inplace(ptr %values, ptr %keys) {
@@ -1895,17 +2010,29 @@ keybody:
   %fastkeyok = icmp ne ptr %fastkey, null
   br i1 %fastkeyok, label %keyfastwrap, label %keyslow
 keyfastwrap:
+  br i1 %isgroup, label %groupfastkey, label %otherfastkey
+groupfastkey:
+  %fastflagp = getelementptr i8, ptr %flags, i64 %i
+  store i8 1, ptr %fastflagp
+  br label %keyappend
+otherfastkey:
   %fastarr = call ptr @j_array()
   call void @j_push(ptr %fastarr, ptr %fastkey)
   br label %keyappend
 keyslow:
   %s = call ptr @b_arg(ptr %args, i64 0, ptr %v, ptr %env)
+  br i1 %isgroup, label %groupslowkey, label %keycheck
+groupslowkey:
+  %slowflagp = getelementptr i8, ptr %flags, i64 %i
+  store i8 0, ptr %slowflagp
+  br label %keycheck
+keycheck:
   %keyerr = load ptr, ptr @j_error
   %keybad = icmp ne ptr %keyerr, %errbefore
   br i1 %keybad, label %abort, label %keyappend
 keyappend:
-  %keyval = phi ptr [%fastarr, %keyfastwrap], [%s, %keyslow]
-  %steppure = phi i1 [%looppure, %keyfastwrap], [false, %keyslow]
+  %keyval = phi ptr [%fastkey, %groupfastkey], [%fastarr, %otherfastkey], [%s, %keycheck]
+  %steppure = phi i1 [%looppure, %groupfastkey], [%looppure, %otherfastkey], [false, %keycheck]
   call void @j_push(ptr %keysalloc, ptr %keyval)
   %next = add i64 %i, 1
   br label %keyloop
@@ -1914,10 +2041,28 @@ nokeys:
 sort:
   %keys = phi ptr [%keysalloc, %keyloop], [%values, %nokeys]
   %allpure = phi i1 [%looppure, %keyloop], [true, %nokeys]
-  call void @b_sort_inplace(ptr %values, ptr %keys)
+  %trystrings = and i1 %isgroup, %haskey
+  br i1 %trystrings, label %stringcheck, label %sortkeysdirect
+stringcheck:
+  %allstringkeys = call i1 @b_group_keys_all_strings(ptr %keys, i64 %n)
+  br i1 %allstringkeys, label %stringgroup, label %stringfallback
+stringgroup:
+  %stringgroups = call ptr @b_group_by_strings(ptr %values, ptr %keys, i64 %n)
+  %groupok = icmp ne ptr %stringgroups, null
+  br i1 %groupok, label %stringreturn, label %stringfallback
+stringreturn:
+  ret ptr %stringgroups
+stringfallback:
+  %wrappedkeys = call ptr @b_group_keys_wrap_fast(ptr %keys, ptr %flags, i64 %n)
+  br label %sortkeys
+sortkeysdirect:
+  br label %sortkeys
+sortkeys:
+  %orderedkeys = phi ptr [%keys, %sortkeysdirect], [%wrappedkeys, %stringfallback]
+  call void @b_sort_inplace(ptr %values, ptr %orderedkeys)
   br i1 %needflags, label %flagstart, label %rewindcheck
 flagstart:
-  %kd = call ptr @b_data(ptr %keys)
+  %kd = call ptr @b_data(ptr %orderedkeys)
   br label %flagloop
 flagloop:
   %fi = phi i64 [0, %flagstart], [%finext, %flagstore]

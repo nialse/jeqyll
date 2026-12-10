@@ -18,16 +18,26 @@
 ; so the reading process may exit by any path.
 ;
 ; Chunk k covers [b(k), b(k+1)): b(0) = 0, and b(k) is the position after
-; the first line feed at or after k MiB (or the file size). Chunk states:
-; 0 unclaimed, 1 worker busy, 2 reader, 3 done, 4 failed. Workers only claim
+; the first line feed at or after k MiB (or the file size). A chunk state is
+; one i32: its low byte is 0 unclaimed, 1 worker busy, 2 reader, 3 done,
+; 4 failed, and the bits above it are the index of the worker that claimed
+; the chunk. The claim sets both at once, so a busy chunk always names its
+; owner: the reader never waits on a stale one. Workers only claim
 ; chunks in (m, m + 128), m being the chunk the reader is in, and chunk k
 ; uses slot k mod 128, so a slot is reused only after the reader has written
 ; out the chunk that used it.
 ;
 ; Control block: +0 reader's chunk (i64), +8 stop flag (i32), +64 slot
 ; records of 64 bytes (output length, first value start, line feeds from
-; there to the chunk end, column at the end, worker index), +16384 chunk
-; states (i32 each).
+; there to the chunk end, column at the end), +16384 chunk states (i32
+; each).
+;
+; Diagnostics are off unless the command line turns them on from the
+; environment (j_pipeline_configure): the reading process then reports to
+; standard error the input's eligibility, the CPU count, the workers it asked
+; for, the children it got, and what it took from them. The worker count may
+; be overridden there for comparison; nothing else changes, and workers never
+; report.
 
 declare i64 @mmap(i64, i64, i32, i32, i32, i64)
 declare i32 @munmap(i64, i64)
@@ -35,9 +45,9 @@ declare i32 @fork()
 declare i32 @getpid()
 declare i32 @getppid()
 declare i32 @waitpid(i32, ptr, i32)
-declare i32 @open(ptr, i32, i32)
-declare i64 @read(i32, ptr, i64)
+declare i64 @write(i32, ptr, i64)
 declare i32 @close(i32)
+declare i32 @mtrt_online_cpu_count()
 declare i32 @nanosleep(ptr, ptr)
 declare void @_exit(i32) noreturn
 declare i32 @llvm.cttz.i32(i32, i1)
@@ -59,7 +69,6 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 @pl_pids = internal global [32 x i32] zeroinitializer
 @pl_cpus = internal global i32 -1
 @pl_sleep = internal constant [2 x i64] [i64 0, i64 20000]
-@pl_cpufile = private constant [31 x i8] c"/sys/devices/system/cpu/online\00"
 ; Reader side: the chunk it is in, where that chunk ends, and how it reads it.
 @pl_cur = internal global i64 -1
 @pl_curend = internal global i64 0
@@ -70,6 +79,37 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 @pl_wchunk = internal global i64 0
 @pl_wlen = internal global i64 0
 @pl_wfailed = internal global i1 false
+; Diagnostics (j_pipeline_configure): off unless the environment turns them
+; on, and written by the reading process only.
+@pl_profile = internal global i1 false
+@pl_override = internal global i32 0
+@pl_eligible = internal global i1 false
+@pl_spawned = internal global i32 0
+; 0 workers started, 1 no workers wanted, 2 no memory, 3 no child.
+@pl_reason = internal global i32 0
+@pl_usedchunks = internal global i64 0
+@pl_usedbytes = internal global i64 0
+@pl_parentclaims = internal global i64 0
+@pl_diagbuf = internal global [256 x i8] zeroinitializer
+@pl_diagprefix = private constant [16 x i8] c"jeqy: pipeline: "
+@pl_sizefield = private constant [13 x i8] c"mapped size=\00"
+@pl_eligiblefield = private constant [11 x i8] c" eligible=\00"
+@pl_armedfield = private constant [8 x i8] c" armed=\00"
+@pl_cpufield = private constant [5 x i8] c"cpu=\00"
+@pl_workersfield = private constant [10 x i8] c" workers=\00"
+@pl_spawnedfield = private constant [10 x i8] c" spawned=\00"
+@pl_outcomefield = private constant [10 x i8] c" outcome=\00"
+@pl_overridefield = private constant [11 x i8] c" override=\00"
+@pl_usedfield = private constant [15 x i8] c"worker_chunks=\00"
+@pl_bytesfield = private constant [19 x i8] c" worker_out_bytes=\00"
+@pl_parentclaimsfield = private constant [16 x i8] c" parent_claims=\00"
+@pl_chunksfield = private constant [9 x i8] c" chunks=\00"
+@pl_yes = private constant [4 x i8] c"yes\00"
+@pl_no = private constant [3 x i8] c"no\00"
+@pl_ok = private constant [3 x i8] c"ok\00"
+@pl_onecpu = private constant [7 x i8] c"serial\00"
+@pl_nomem = private constant [10 x i8] c"no-memory\00"
+@pl_nokids = private constant [12 x i8] c"no-children\00"
 
 ; The output of the chunk j_pipeline_chunk found, and how the reader's line
 ; and column move over it.
@@ -79,7 +119,7 @@ declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 @j_pipeline_column = global i64 0
 
 ; Chunk size, slots, output capacity per slot.
-@pl_cs = internal constant i64 524288
+@pl_cs = internal constant i64 1048576
 @pl_slots = internal constant i64 128
 @pl_outcap = internal constant i64 4194304
 
@@ -98,7 +138,7 @@ entry:
   ret ptr %p
 }
 
-; Field %field (0-4) of the record of the slot chunk %k uses.
+; Field %field (0-3) of the record of the slot chunk %k uses.
 define internal ptr @pl_slotp(i64 %k, i64 %field) alwaysinline {
 entry:
   %slot = and i64 %k, 127
@@ -120,6 +160,210 @@ entry:
   ret ptr %p
 }
 
+; ------------------------------------------------------------- diagnostics
+
+; Turns the diagnostics on, and sets the worker count the reading process
+; should start with: 0 keeps the host's CPU count. Nothing here changes what
+; the pipeline does unless the diagnostics are on.
+define void @j_pipeline_configure(i1 %profile, i32 %workers) {
+entry:
+  store i1 %profile, ptr @pl_profile
+  store i32 %workers, ptr @pl_override
+  ret void
+}
+
+; Whether the program is one the pipeline can read in parallel (see
+; j_pipeline_enable's caller), for the diagnostics only.
+define void @j_pipeline_set_eligible(i1 %eligible) {
+entry:
+  store i1 %eligible, ptr @pl_eligible
+  ret void
+}
+
+; Appends %n bytes of %s to the diagnostic line at %pos.
+define internal i64 @pl_lit(ptr %s, i64 %n, i64 %pos) {
+entry:
+  %dst = getelementptr i8, ptr @pl_diagbuf, i64 %pos
+  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %s, i64 %n, i1 false)
+  %next = add i64 %pos, %n
+  ret i64 %next
+}
+
+; The decimal digits of %v, at most 20.
+define internal i64 @pl_digits(i64 %v) {
+entry:
+  br label %loop
+loop:
+  %n = phi i64 [ 1, %entry ], [ %nnext, %more ]
+  %limit = phi i64 [ 10, %entry ], [ %limitnext, %more ]
+  %full = icmp uge i64 %v, %limit
+  %room = icmp ult i64 %n, 20
+  %grow = and i1 %full, %room
+  br i1 %grow, label %more, label %done
+more:
+  %nnext = add i64 %n, 1
+  %limitnext = mul i64 %limit, 10
+  br label %loop
+done:
+  ret i64 %n
+}
+
+; Appends the decimal digits of %v to the diagnostic line at %pos.
+define internal i64 @pl_uint(i64 %pos, i64 %v) {
+entry:
+  %n = call i64 @pl_digits(i64 %v)
+  %end = add i64 %pos, %n
+  br label %loop
+loop:
+  %i = phi i64 [ %n, %entry ], [ %inext, %loop ]
+  %value = phi i64 [ %v, %entry ], [ %shrink, %loop ]
+  %at = add i64 %pos, %i
+  %at1 = sub i64 %at, 1
+  %digit = urem i64 %value, 10
+  %code = add i64 %digit, 48
+  %ch = trunc i64 %code to i8
+  %p = getelementptr i8, ptr @pl_diagbuf, i64 %at1
+  store i8 %ch, ptr %p
+  %shrink = udiv i64 %value, 10
+  %inext = sub i64 %i, 1
+  %more = icmp ugt i64 %inext, 0
+  br i1 %more, label %loop, label %done
+done:
+  ret i64 %end
+}
+
+; Writes the diagnostic line up to %pos, with its line feed, to standard
+; error. A failed write only ends the diagnostics.
+define internal void @pl_emit(i64 %pos) {
+entry:
+  %nl = getelementptr i8, ptr @pl_diagbuf, i64 %pos
+  store i8 10, ptr %nl
+  %len = add i64 %pos, 1
+  br label %attempt
+attempt:
+  %done = phi i64 [ 0, %entry ], [ %next, %advance ], [ %done, %retry ]
+  %tries = phi i32 [ 0, %entry ], [ %tries, %advance ], [ %triesnext, %retry ]
+  %more = icmp ult i64 %done, %len
+  br i1 %more, label %body, label %end
+body:
+  %at = getelementptr i8, ptr @pl_diagbuf, i64 %done
+  %left = sub i64 %len, %done
+  %w = call i64 @write(i32 2, ptr %at, i64 %left)
+  %ok = icmp sgt i64 %w, 0
+  br i1 %ok, label %advance, label %failed
+advance:
+  %next = add i64 %done, %w
+  br label %attempt
+failed:
+  %many = icmp sgt i32 %tries, 3
+  br i1 %many, label %end, label %retry
+retry:
+  %triesnext = add i32 %tries, 1
+  br label %attempt
+end:
+  ret void
+}
+
+; The mapped input: whether a parallel reading could start, and whether this
+; file is big enough for it.
+define internal void @pl_report_start(i64 %size, i1 %armed) {
+entry:
+  %on = load i1, ptr @pl_profile
+  br i1 %on, label %build, label %done
+build:
+  %p0 = call i64 @pl_lit(ptr @pl_diagprefix, i64 16, i64 0)
+  %p1 = call i64 @pl_lit(ptr @pl_sizefield, i64 12, i64 %p0)
+  %p2 = call i64 @pl_uint(i64 %p1, i64 %size)
+  %p3 = call i64 @pl_lit(ptr @pl_eligiblefield, i64 10, i64 %p2)
+  %eligible = load i1, ptr @pl_eligible
+  %eword = select i1 %eligible, ptr @pl_yes, ptr @pl_no
+  %elen = select i1 %eligible, i64 3, i64 2
+  %p4 = call i64 @pl_lit(ptr %eword, i64 %elen, i64 %p3)
+  %p5 = call i64 @pl_lit(ptr @pl_armedfield, i64 7, i64 %p4)
+  %armed64 = zext i1 %armed to i64
+  %p6 = call i64 @pl_uint(i64 %p5, i64 %armed64)
+  call void @pl_emit(i64 %p6)
+  br label %done
+done:
+  ret void
+}
+
+; The workers this file's reading process asked for, the children it got,
+; and why it got none.
+define internal void @pl_report_spawn() {
+entry:
+  %on = load i1, ptr @pl_profile
+  br i1 %on, label %build, label %done
+build:
+  %p0 = call i64 @pl_lit(ptr @pl_diagprefix, i64 16, i64 0)
+  %p1 = call i64 @pl_lit(ptr @pl_cpufield, i64 4, i64 %p0)
+  %cpus = load i32, ptr @pl_cpus
+  %cpus64 = sext i32 %cpus to i64
+  %p2 = call i64 @pl_uint(i64 %p1, i64 %cpus64)
+  %p3 = call i64 @pl_lit(ptr @pl_workersfield, i64 9, i64 %p2)
+  %workers = load i32, ptr @pl_workers
+  %workers64 = sext i32 %workers to i64
+  %p4 = call i64 @pl_uint(i64 %p3, i64 %workers64)
+  %p5 = call i64 @pl_lit(ptr @pl_spawnedfield, i64 9, i64 %p4)
+  %spawned = load i32, ptr @pl_spawned
+  %spawned64 = sext i32 %spawned to i64
+  %p6 = call i64 @pl_uint(i64 %p5, i64 %spawned64)
+  %p7 = call i64 @pl_lit(ptr @pl_outcomefield, i64 9, i64 %p6)
+  %reason = load i32, ptr @pl_reason
+  %one = icmp eq i32 %reason, 1
+  %two = icmp eq i32 %reason, 2
+  %three = icmp eq i32 %reason, 3
+  %w0 = select i1 %one, ptr @pl_onecpu, ptr @pl_ok
+  %l0 = select i1 %one, i64 6, i64 2
+  %w1 = select i1 %two, ptr @pl_nomem, ptr %w0
+  %l1 = select i1 %two, i64 9, i64 %l0
+  %w2 = select i1 %three, ptr @pl_nokids, ptr %w1
+  %l2 = select i1 %three, i64 11, i64 %l1
+  %p8 = call i64 @pl_lit(ptr %w2, i64 %l2, i64 %p7)
+  %override = load i32, ptr @pl_override
+  %forced = icmp sgt i32 %override, 0
+  br i1 %forced, label %overridden, label %emit
+overridden:
+  %p9 = call i64 @pl_lit(ptr @pl_overridefield, i64 10, i64 %p8)
+  %override64 = sext i32 %override to i64
+  %p10 = call i64 @pl_uint(i64 %p9, i64 %override64)
+  br label %emit
+emit:
+  %end = phi i64 [ %p8, %build ], [ %p10, %overridden ]
+  call void @pl_emit(i64 %end)
+  br label %done
+done:
+  ret void
+}
+
+; What the reading process took from the workers, and what it read itself.
+define internal void @pl_report_stop() {
+entry:
+  %on = load i1, ptr @pl_profile
+  br i1 %on, label %build, label %done
+build:
+  %p0 = call i64 @pl_lit(ptr @pl_diagprefix, i64 16, i64 0)
+  %p1 = call i64 @pl_lit(ptr @pl_usedfield, i64 14, i64 %p0)
+  %used = load i64, ptr @pl_usedchunks
+  %p2 = call i64 @pl_uint(i64 %p1, i64 %used)
+  %p3 = call i64 @pl_lit(ptr @pl_bytesfield, i64 18, i64 %p2)
+  %bytes = load i64, ptr @pl_usedbytes
+  %p4 = call i64 @pl_uint(i64 %p3, i64 %bytes)
+  %p5 = call i64 @pl_lit(ptr @pl_parentclaimsfield, i64 15, i64 %p4)
+  %claimed = load i64, ptr @pl_parentclaims
+  %p6 = call i64 @pl_uint(i64 %p5, i64 %claimed)
+  %p7 = call i64 @pl_lit(ptr @pl_chunksfield, i64 8, i64 %p6)
+  %chunks = load i64, ptr @pl_chunks
+  %p8 = call i64 @pl_uint(i64 %p7, i64 %chunks)
+  call void @pl_emit(i64 %p8)
+  store i64 0, ptr @pl_usedchunks
+  store i64 0, ptr @pl_usedbytes
+  store i64 0, ptr @pl_parentclaims
+  br label %done
+done:
+  ret void
+}
+
 ; Turns parallel reading on for files mapped from now on. The caller has
 ; checked that the program reads each input on its own.
 define void @j_pipeline_enable() {
@@ -134,62 +378,13 @@ entry:
   ret i1 %w
 }
 
-; The number of CPUs online, from a list of ranges such as "0-3,6"; 1 when
-; it cannot be read.
+; Use one reader when the runtime cannot determine a usable count.
 define internal i32 @pl_count_cpus() {
 entry:
-  %buf = alloca [256 x i8], align 1
-  %fd = call i32 @open(ptr @pl_cpufile, i32 0, i32 0)
-  %bad = icmp slt i32 %fd, 0
-  br i1 %bad, label %one, label %readit
-readit:
-  %n = call i64 @read(i32 %fd, ptr %buf, i64 255)
-  %closed = call i32 @close(i32 %fd)
-  %empty = icmp slt i64 %n, 1
-  br i1 %empty, label %one, label %parse
-parse:
-  br label %loop
-loop:
-  %i = phi i64 [ 0, %parse ], [ %inext, %next ]
-  %cur = phi i64 [ 0, %parse ], [ %curnext, %next ]
-  %lo = phi i64 [ -1, %parse ], [ %lonext, %next ]
-  %total = phi i64 [ 0, %parse ], [ %totalnext, %next ]
-  %more = icmp slt i64 %i, %n
-  br i1 %more, label %byte, label %finish
-byte:
-  %p = getelementptr i8, ptr %buf, i64 %i
-  %c = load i8, ptr %p
-  %d = sub i8 %c, 48
-  %digit = icmp ult i8 %d, 10
-  %dash = icmp eq i8 %c, 45
-  %dd = zext i8 %d to i64
-  %c10 = mul i64 %cur, 10
-  %withdigit = add i64 %c10, %dd
-  ; A dash starts a range at the number so far; anything else ends a range.
-  %endrange = or i1 %digit, %dash
-  %closes = xor i1 %endrange, true
-  %start = select i1 %dash, i64 %cur, i64 %lo
-  %haslo = icmp sge i64 %lo, 0
-  %from = select i1 %haslo, i64 %lo, i64 %cur
-  %span0 = sub i64 %cur, %from
-  %span = add i64 %span0, 1
-  %added = add i64 %total, %span
-  %totalnext = select i1 %closes, i64 %added, i64 %total
-  %lonext0 = select i1 %closes, i64 -1, i64 %start
-  %lonext = select i1 %digit, i64 %lo, i64 %lonext0
-  %cursep = select i1 %digit, i64 %withdigit, i64 0
-  %curnext = select i1 %dash, i64 0, i64 %cursep
-  br label %next
-next:
-  %inext = add i64 %i, 1
-  br label %loop
-finish:
-  %positive = icmp sgt i64 %total, 0
-  %t32 = trunc i64 %total to i32
-  %r = select i1 %positive, i32 %t32, i32 1
-  ret i32 %r
-one:
-  ret i32 1
+  %count = call i32 @mtrt_online_cpu_count()
+  %valid = icmp sgt i32 %count, 0
+  %result = select i1 %valid, i32 %count, i32 1
+  ret i32 %result
 }
 
 ; Index of the first line feed at or after %from, or %size. Mapped input is
@@ -288,9 +483,15 @@ scan:
   %k = phi i64 [ %low, %window ], [ %knext, %next ]
   %some = icmp ult i64 %k, %limit
   br i1 %some, label %try, label %none
+; The claim carries this worker's index in the state word itself, so the
+; chunk is never busy without an owner the reader could wait for.
 try:
   %sp = call ptr @pl_statep(i64 %k)
-  %cx = cmpxchg ptr %sp, i32 0, i32 1 acq_rel acquire, align 4
+  %me = load i64, ptr @pl_index
+  %me32 = trunc i64 %me to i32
+  %shifted = shl i32 %me32, 8
+  %busy = or i32 %shifted, 1
+  %cx = cmpxchg ptr %sp, i32 0, i32 %busy acq_rel acquire, align 4
   %won = extractvalue { i32, i1 } %cx, 1
   br i1 %won, label %claimed, label %next
 next:
@@ -304,9 +505,6 @@ idle:
   %slept = call i32 @nanosleep(ptr @pl_sleep, ptr null)
   br label %pick
 claimed:
-  %index = load i64, ptr @pl_index
-  %ownerp = call ptr @pl_slotp(i64 %k, i64 4)
-  store i64 %index, ptr %ownerp
   store i64 %k, ptr @pl_wchunk
   store i64 0, ptr @pl_wlen
   store i1 false, ptr @pl_wfailed
@@ -389,8 +587,13 @@ counted:
 publish:
   %ok = phi i1 [ false, %entry ], [ true, %counted ]
   %state = select i1 %ok, i32 3, i32 4
+  ; The state keeps naming this worker, as the claim left it.
+  %me = load i64, ptr @pl_index
+  %me32 = trunc i64 %me to i32
+  %shifted = shl i32 %me32, 8
+  %packed = or i32 %shifted, %state
   %statep = call ptr @pl_statep(i64 %k)
-  store atomic i32 %state, ptr %statep release, align 4
+  store atomic i32 %packed, ptr %statep release, align 4
   call void @pl_claim(ptr %posp, ptr %endp)
   ret void
 }
@@ -442,7 +645,8 @@ define void @j_pipeline_start(ptr %data, i64 %size) {
 entry:
   %enabled = load i1, ptr @pl_enabled
   %cs = load i64, ptr @pl_cs
-  %min = shl i64 %cs, 3
+  ; Four chunks' worth: parallel reading arms at 4 MiB of input.
+  %min = shl i64 %cs, 2
   %large = icmp uge i64 %size, %min
   %go = and i1 %enabled, %large
   br i1 %go, label %arm, label %done
@@ -452,6 +656,7 @@ arm:
   store i32 1, ptr @pl_armed
   br label %done
 done:
+  call void @pl_report_start(i64 %size, i1 %go)
   ret void
 }
 
@@ -474,10 +679,21 @@ countcpus:
 havecpus:
   %ncpu = phi i32 [ %known, %cpus ], [ %counted, %countcpus ]
   ; One worker per CPU: the reader mostly waits for them.
-  %wbig = icmp sgt i32 %ncpu, 31
-  %workers = select i1 %wbig, i32 31, i32 %ncpu
-  %some = icmp sgt i32 %ncpu, 1
-  br i1 %some, label %buffers, label %parentdone
+  %cbig = icmp sgt i32 %ncpu, 31
+  %wcap = select i1 %cbig, i32 31, i32 %ncpu
+  ; The diagnostics may ask for another number of workers, including none.
+  %override = load i32, ptr @pl_override
+  %forced = icmp sgt i32 %override, 0
+  %profiled = load i1, ptr @pl_profile
+  %useoverride = and i1 %forced, %profiled
+  %workers = select i1 %useoverride, i32 %override, i32 %wcap
+  store i32 %workers, ptr @pl_workers
+  store i32 0, ptr @pl_spawned
+  %some = icmp sgt i32 %workers, 1
+  br i1 %some, label %buffers, label %serial
+serial:
+  store i32 1, ptr @pl_reason
+  br label %parentdone
 buffers:
   %have = load ptr, ptr @pl_out
   %fresh = icmp eq ptr %have, null
@@ -487,7 +703,7 @@ allocate:
   %all = shl i64 %cap, 7
   %out = call ptr @pl_map(i64 %all)
   %nomem = icmp eq ptr %out, null
-  br i1 %nomem, label %parentdone, label %keep
+  br i1 %nomem, label %nomemory, label %keep
 keep:
   store ptr %out, ptr @pl_out
   br label %setup
@@ -499,7 +715,10 @@ setup:
   %controlsize = add i64 %statebytes, 16384
   %control = call ptr @pl_map(i64 %controlsize)
   %nocontrol = icmp eq ptr %control, null
-  br i1 %nocontrol, label %parentdone, label %spawn
+  br i1 %nocontrol, label %nomemory, label %spawn
+nomemory:
+  store i32 2, ptr @pl_reason
+  br label %parentdone
 spawn:
   store i64 %n, ptr @pl_chunks
   store ptr %control, ptr @pl_control
@@ -507,6 +726,7 @@ spawn:
   store i64 -1, ptr @pl_cur
   store i64 0, ptr @pl_curend
   store i1 false, ptr @pl_curdone
+  store i32 0, ptr @pl_reason
   call void @pl_reap(i32 0)
   %self = call i32 @getpid()
   store i32 %self, ptr @pl_parent
@@ -532,7 +752,10 @@ child:
   ret i1 true
 parent:
   %ok = icmp sgt i32 %pid, 0
-  %slotp = getelementptr [32 x i32], ptr @pl_pids, i64 0, i32 %spawned
+  ; A child's identity is the index of the fork that made it (pl_index), so
+  ; its pid goes in the slot of that index. A failed fork leaves its slot
+  ; empty instead of shifting every later worker to the slot before it.
+  %slotp = getelementptr [32 x i32], ptr @pl_pids, i64 0, i32 %i
   br i1 %ok, label %record, label %forked
 record:
   store i32 %pid, ptr %slotp
@@ -543,17 +766,19 @@ forked:
   %inext = add i32 %i, 1
   br label %forkloop
 started:
-  store i32 %spawned, ptr @pl_workers
+  store i32 %spawned, ptr @pl_spawned
   %any = icmp sgt i32 %spawned, 0
   br i1 %any, label %running, label %unspawned
 unspawned:
   %ca = ptrtoint ptr %control to i64
   %u = call i32 @munmap(i64 %ca, i64 %controlsize)
+  store i32 3, ptr @pl_reason
   br label %parentdone
 running:
   store i1 true, ptr @pl_active
   br label %parentdone
 parentdone:
+  call void @pl_report_spawn()
   ret i1 false
 }
 
@@ -568,8 +793,12 @@ entry:
   br i1 %worker, label %workerexit, label %reader
 workerexit:
   %k = load i64, ptr @pl_wchunk
+  %me = load i64, ptr @pl_index
+  %me32 = trunc i64 %me to i32
+  %shifted = shl i32 %me32, 8
+  %failed = or i32 %shifted, 4
   %wsp = call ptr @pl_statep(i64 %k)
-  store atomic i32 4, ptr %wsp release, align 4
+  store atomic i32 %failed, ptr %wsp release, align 4
   call void @_exit(i32 0)
   unreachable
 reader:
@@ -587,6 +816,7 @@ release:
   %size = load i64, ptr @pl_controlsize
   %u = call i32 @munmap(i64 %ca, i64 %size)
   store i1 false, ptr @pl_active
+  call void @pl_report_stop()
   br label %done
 done:
   ret void
@@ -694,22 +924,33 @@ claim:
   %sp = call ptr @pl_statep(i64 %cur)
   %cx = cmpxchg ptr %sp, i32 0, i32 2 acq_rel acquire, align 4
   %won = extractvalue { i32, i1 } %cx, 1
-  br i1 %won, label %mine, label %wait
+  br i1 %won, label %wonself, label %wait
+wonself:
+  ; Counted only for the diagnostics: the reader's own direct claims here,
+  ; not the chunks it takes over from a failed or a missing worker.
+  %profiling = load i1, ptr @pl_profile
+  br i1 %profiling, label %claims, label %mine
+claims:
+  %claimed = load i64, ptr @pl_parentclaims
+  %claimednext = add i64 %claimed, 1
+  store i64 %claimednext, ptr @pl_parentclaims
+  br label %mine
 mine:
   store i1 false, ptr @pl_curdone
   br label %locate
 wait:
   %spins = phi i64 [ 0, %claim ], [ %spinsnext, %spin ], [ 0, %sleep ]
   %st = load atomic i32, ptr %sp acquire, align 4
-  %busy = icmp eq i32 %st, 1
+  %state = and i32 %st, 255
+  %busy = icmp eq i32 %state, 1
   br i1 %busy, label %spin, label %settled
 spin:
   %spinsnext = add i64 %spins, 1
   %long = icmp ugt i64 %spinsnext, 2000
   br i1 %long, label %nap, label %wait
 nap:
-  %ownerp = call ptr @pl_slotp(i64 %cur, i64 4)
-  %owner = load i64, ptr %ownerp
+  %owner32 = lshr i32 %st, 8
+  %owner = zext i32 %owner32 to i64
   %gone = call i1 @pl_worker_gone(i64 %owner)
   br i1 %gone, label %abandoned, label %sleep
 sleep:
@@ -718,10 +959,12 @@ sleep:
 abandoned:
   ; The worker died with the chunk (a fatal error); read it here.
   %again = load atomic i32, ptr %sp acquire, align 4
-  %stillbusy = icmp eq i32 %again, 1
+  %againstate = and i32 %again, 255
+  %stillbusy = icmp eq i32 %againstate, 1
   br i1 %stillbusy, label %mine, label %settled
 settled:
-  %done = icmp eq i32 %st, 3
+  %finalstate = phi i32 [ %state, %wait ], [ %againstate, %abandoned ]
+  %done = icmp eq i32 %finalstate, 3
   store i1 %done, ptr @pl_curdone
   br label %locate
 none:
@@ -750,7 +993,37 @@ found:
   store i64 %len, ptr @j_pipeline_length
   store i64 %lines, ptr @j_pipeline_lines
   store i64 %col, ptr @j_pipeline_column
+  %counted = load i1, ptr @pl_profile
+  br i1 %counted, label %taken, label %kept
+taken:
+  %used = load i64, ptr @pl_usedchunks
+  %usednext = add i64 %used, 1
+  store i64 %usednext, ptr @pl_usedchunks
+  %bytes = load i64, ptr @pl_usedbytes
+  %bytesnext = add i64 %bytes, %len
+  store i64 %bytesnext, ptr @pl_usedbytes
+  br label %kept
+kept:
   ret i64 %curend2
 no:
   ret i64 -1
+}
+
+; The online CPU count, for docpar.ll's worker arithmetic.
+define i32 @j_pipeline_cpu_count() {
+  %n = call i32 @pl_count_cpus()
+  ret i32 %n
+}
+
+; The diagnostics worker override (0 unless profiling asked for one), for
+; docpar.ll: the same override the pipeline honours in pl_spawn.
+define i32 @j_pipeline_override() {
+entry:
+  %profiled = load i1, ptr @pl_profile
+  br i1 %profiled, label %read, label %none
+read:
+  %o = load i32, ptr @pl_override
+  ret i32 %o
+none:
+  ret i32 0
 }

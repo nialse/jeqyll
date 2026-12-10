@@ -17,6 +17,13 @@
 @j_input_formatted = global %IV zeroinitializer
 ; Stands for the output of a chunk a worker has read (see pipeline.ll).
 @j_input_chunk = global %IV zeroinitializer
+; Stands for a value docpar.ll combined in parallel (see docpar.ll); the
+; combined value itself is in @j_input_docpar_value.
+@j_input_docpar = global %IV zeroinitializer
+@j_input_docpar_value = external global ptr
+; Line feeds in the value docpar.ll last handled, or -1 (see dp_try_inner).
+@j_input_docpar_lines = global i64 -1
+declare i32 @j_docpar_try(ptr, i64, i64, ptr, i32, ptr)
 @j_parse_newline = external global i1
 @in_scratch_cap = internal global i64 0
 @mtrt_errno_EINTR = external constant i32
@@ -1221,6 +1228,7 @@ entry:
   %depthp = getelementptr %Input, ptr %reader, i32 0, i32 21
   %causep = getelementptr %Input, ptr %reader, i32 0, i32 23
   %ndoff = alloca i64
+  %dpoff = alloca i64
   %ndole = alloca ptr
   %ndolm = alloca ptr
   %ndolo = alloca i64
@@ -1484,7 +1492,27 @@ mdparse:
   store i1 false, ptr @j_parse_newline
   %mdformat = load ptr, ptr @in_format
   %mdformatting = icmp ne ptr %mdformat, null
+  br label %mdocpar
+mdocpar:
+  %mdfflags0 = load i32, ptr @in_format_flags
+  %dpcode = call i32 @j_docpar_try(ptr %mdbuf, i64 %mdend, i64 %mdpos, ptr %mdformat, i32 %mdfflags0, ptr %dpoff)
+  %dpvalue = icmp eq i32 %dpcode, 2
+  br i1 %dpvalue, label %mdvalue, label %dpfmtcheck
+dpfmtcheck:
+  %dpfmt = icmp eq i32 %dpcode, 1
+  br i1 %dpfmt, label %mdformatted2, label %mdmodecheck
+mdmodecheck:
   br i1 %mdformatting, label %mdtryformat, label %mdplancheck
+mdvalue:
+  %dpused = load i64, ptr %dpoff
+  %dprel = sub i64 %dpused, %mdpos
+  store i64 %dprel, ptr %ndoff
+  br label %mdgot
+mdformatted2:
+  %dpused2 = load i64, ptr %dpoff
+  %dprel2 = sub i64 %dpused2, %mdpos
+  store i64 %dprel2, ptr %ndoff
+  br label %mdgot
 mdtryformat:
   %mdflenp = getelementptr { ptr, i64, i64 }, ptr %mdformat, i32 0, i32 1
   store i64 0, ptr %mdflenp
@@ -1517,7 +1545,7 @@ mdfull:
   %mdfval = call ptr @j_parse(ptr %mdslice, i64 %mdlen, ptr %ndoff)
   br label %mdgot
 mdgot:
-  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ], [ @j_input_formatted, %mdformatted ]
+  %mdval = phi ptr [ %mdpval, %mdproject ], [ %mdfval, %mdfull ], [ @j_input_formatted, %mdformatted ], [ @j_input_formatted, %mdformatted2 ], [ @j_input_docpar, %mdvalue ]
   %mdok = icmp ne ptr %mdval, null
   br i1 %mdok, label %mdused, label %ndrestore
 mdused:
@@ -1545,10 +1573,17 @@ mdaccept:
   %mdspans = load i1, ptr @j_parse_newline
   br i1 %mdspans, label %mdcountlines, label %mdcounted
 mdcountlines:
+  %dplines = load i64, ptr @j_input_docpar_lines
+  %dpuse = icmp sge i64 %dplines, 0
+  br i1 %dpuse, label %mdlinesdp, label %mdcountlinesdo
+mdlinesdp:
+  store i64 -1, ptr @j_input_docpar_lines
+  br label %mdcounted
+mdcountlinesdo:
   %mdcountedlines = call i64 @in_count_lines(ptr %mdslice, i64 %mdcount)
   br label %mdcounted
 mdcounted:
-  %mdlines = phi i64 [ 0, %mdaccept ], [ %mdcountedlines, %mdcountlines ]
+  %mdlines = phi i64 [ 0, %mdaccept ], [ %dplines, %mdlinesdp ], [ %mdcountedlines, %mdcountlinesdo ]
   %mdhaslines = icmp ne i64 %mdlines, 0
   %mdlinep = getelementptr %Input, ptr %reader, i32 0, i32 8
   %mdcolp = getelementptr %Input, ptr %reader, i32 0, i32 9
